@@ -1,0 +1,216 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797137735977,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797137735977,
+      "tag": "0002_tx_bars_and_import_catalog",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797221051675,
+      "tag": "0003_strategy_tick_precompute",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797235119052,
+      "tag": "0004_strategy_er_mask_entry_er",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797241435860,
+      "tag": "0005_combo_mask_entry_chop_overlap",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797445069537,
+      "tag": "0006_b_trade_points",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797445164070,
+      "tag": "0007_b_trade_points_tick_idx",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797446659216,
+      "tag": "0008_b_key_bar_definition_purge_old_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1797448285948,
+      "tag": "0009_dashed_cross_backtest_checkpoint",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1797451373244,
+      "tag": "0010_b_entry_key_close_cross_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1797467237811,
+      "tag": "0011_turtle_backtest_checkpoint",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1797478287730,
+      "tag": "0012_b_key_bar_close_above_open_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797484522523,
+      "tag": "0013_b_take_profit_arm_300_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1797487125592,
+      "tag": "0014_b_take_profit_giveback_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1797489213176,
+      "tag": "0015_b_stop_entry_minus_200_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1797497772293,
+      "tag": "0016_b_stop_entry_minus_300_fractal_raise_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1797502033397,
+      "tag": "0017_b_stop_breakeven_raise_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1797508826049,
+      "tag": "0018_b_breakeven_trigger_150_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1797516600650,
+      "tag": "0019_b_breakeven_trigger_200_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1797521683353,
+      "tag": "0020_b_stop_raise_plus300_to_entry_plus100_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1797577016918,
+      "tag": "0021_tick_cache_tx_near_month",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1797580777428,
+      "tag": "0022_b_prev60_close_decline_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1797585824754,
+      "tag": "0023_b_session_end_forced_close_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1797586566257,
+      "tag": "0024_b_prev60_close_below_prevprev_low_distance_wick_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1797596953480,
+      "tag": "0025_b_initial_stop_prev_5m_bar_low_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1797601953211,
+      "tag": "0026_b_trade_points_max_profit",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1797603847113,
+      "tag": "0027_b_breakeven_raise_at_plus100_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1797607759751,
+      "tag": "0028_b_ladder_giveback_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1797609516412,
+      "tag": "0029_b_initial_stop_bottom_fractal_low_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1797610395779,
+      "tag": "0030_b_initial_stop_key_low_when_fractal_above_entry_purge_cache",
+      "breakpoints": true
+    }
+  ]
+}

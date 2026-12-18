@@ -1,0 +1,8 @@
+{
+  "description": "台指期期貨 K 棒看盤、逐筆 TICK 重播與策略回測介面，資料 2011 至 2026。",
+  "entry": "client/dist/index.html",
+  "name": "台指期 Tradovate 看盤介面 m3",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "tai-zhi-qi-tradovate-kan-pan-jie-mian-m3"
+}
