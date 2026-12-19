@@ -72,7 +72,6 @@ import { computeCrossUpStats, type CrossUpStats } from "./crossup";
 import {
   applyDashedCrossTick,
   createDashedCrossState,
-  flushDashedCrossSessionEnd,
   summarizeDashedCross,
   type DashedCrossState,
   type DashedCrossSummary,
@@ -2520,33 +2519,35 @@ const crossUpStatsSchema = z.object({
 // the previous completed 60m close (the 5m chart's white dashed
 // step line) buys; stop = entry 5m bar's formed low, a 5m close
 // below MIN(MA5,MA10,MA20) exits at the next tick. B組
-// prev60WickTop (entry corrected 2026-12-17) — a key 5m bar crosses
-// up through the previous completed 60m lower-wick top min(open,
-// close) intraday, closes above it and above its own open, and
-// (since 2026-12-18) the signal is only accepted when that
-// previous 60m bar closed below the low of the 60m bar before
-// it by more than its own lower-wick length （前60K收盤價 <
-// 前前60K最低價且距離（前前60K最低−前60K收盤）> 前60K下影線
-// min（前60K開，收）−前60K低， relative to the key bar's bucket);
-// confirmation arms a pending signal, entry is the first tick from
-// the next bar on crossing up through the key bar's close price, a
-// tick at/below the key low before entry cancels, stop =
-// initially the most recent confirmed bottom fractal low before
-// the entry bar when at/below the entry price, otherwise the key
-// bar low (also when no bottom fractal has confirmed yet; a
-// fractal low exactly at entry is kept), raised to the entry
-// price (breakeven) at +100 tick profit when that is higher,
-// take-profit (ladder giveback, changed 2026-12-18, replacing
-// the single +300 / shrink-to-70% rule) = once the maximum tick
-// profit since entry reaches +200, a tick whose profit shrinks
-// to <= the retained fraction for the maximum's tier exits
-// (maximum >= 600 keeps 90%, >= 400 keeps 70%, >= 200 keeps
-// 50%; the fraction steps up as the maximum grows). Session-end forced close (2026-12-18, B組 only): still
-// holding at night 05:00 / day 13:30 force-closes at that
-// session's last tick (day: last tick before 13:30), reasons
-// nightSessionEnd/daySessionEnd; after 13:30 the rest of the day
-// session arms no signal and takes no entry until the next
-// session, pending signals keep across sessions as before.
+// prev60WickTop (legacy name; entry redefined 2026-12-19, 只用
+// tick 上穿日K MAXMA 進場） — while flat, a tick crossing up
+// through the daily MAXMA buys (previous tick <= MAXMA and
+// this tick > MAXMA, both against that trading day's MAXMA =
+// max(MA5, MA10, MA20) over the last completed trading-day
+// closes before the day, previous trading day included, fixed
+// within the day, warm-up < 20 completed trading days blocks;
+// the former key bar / entry filter / average-price entry /
+// pending signal / pending replacement were all removed, so
+// merely being above MAXMA never enters and re-entry needs a
+// fresh cross), stop = initially the most recent confirmed
+// bottom fractal low before the entry bar when at/below the
+// entry price, otherwise the entry bar's formed low (also
+// when no bottom fractal has confirmed yet; a fractal low
+// exactly at entry is kept), raised to the entry price
+// (breakeven) at +100 tick profit when that is higher,
+// take-profit (ladder giveback) = once the maximum tick
+// profit since entry reaches +200, a tick whose profit
+// shrinks to <= the retained percentage for the maximum's tier
+// exits (maximum >= 200 keeps 25%, every further +100 of
+// maximum adds 5 points — >= 300 keeps 30%, >= 400 keeps 35%,
+// >= 500 keeps 40%, >= 600 keeps 45%, ... — capped at 95% from
+// maximum >= 1600; the percentage steps up as the maximum
+// grows). No session-end forced close (removed 2026-12-19,
+// 關掉換盤強制平倉）: a B position carries across sessions/days
+// （跨盤續抱） until stop/giveback exits, and the 13:30-13:45
+// tail takes entries like any other time; legacy reasons
+// nightSessionEnd/daySessionEnd are never produced (byReason
+// always 0 for them).
 // Checkpoint state is JSON: kept in server memory and in
 // dashed_cross_checkpoint between calls and also returned so the
 // caller can pass it back via `state` to resume after a restart.
@@ -2569,6 +2570,10 @@ const dashedCrossSummarySchema = z.object({
   entriesBeforeWarmup: z.number(),
   signalsArmed: z.number(),
   signalsCancelled: z.number(),
+  entryCrossBlockedMaxMa: z.number(),
+  signalsReplaced: z.number(),
+  avgEntrySignalsArmed: z.number(),
+  avgPriceEntries: z.number(),
   keyBarsRejectedPrev60Filter: z.number(),
   stopRaises: z.number(),
   raisedStopExits: z.number(),
@@ -2582,6 +2587,8 @@ const dashedCrossSummarySchema = z.object({
   pendingSignal: z
     .object({
       keyClosePrice: z.number(),
+      avgEntryPrice: z.number().nullable(),
+      prev60ClosePrice: z.number(),
       stopPrice: z.number(),
       level: z.number(),
       keyBucketS: z.number(),
@@ -2636,6 +2643,7 @@ const dashedCrossSummarySchema = z.object({
       initialStopPrice: z.number(),
       levelAtEntry: z.number(),
       keyClosePrice: z.number().nullable(),
+      entryAvgPrice: z.number().nullable(),
       entryBucketS: z.number(),
       barsHeld: z.number(),
       maxProfit: z.number(),
@@ -2667,7 +2675,7 @@ const dashedCrossResultSchema = z.object({
     .object({
       /** Entry level = previous completed 60m close （前60K收盤虛線）. */
       prev60Close: dashedCrossSummarySchema,
-      /** Entry level = previous completed 60m lower-wick top min(open,close). */
+      /** B組 (legacy name): entry = tick cross up through the daily MAXMA. */
       prev60WickTop: dashedCrossSummarySchema,
     })
     .nullable(),
@@ -2699,14 +2707,14 @@ async function runDashedCrossBacktest(
   const lastDay = catalogDays[catalogDays.length - 1]?.date ?? null;
 
   interface Checkpoint {
-    version: 21;
+    version: 29;
     lastDay: string | null;
     daysProcessed: number;
     prev60Close: DashedCrossState;
     prev60WickTop: DashedCrossState;
   }
   const freshCheckpoint = (): Checkpoint => ({
-    version: 21,
+    version: 29,
     lastDay: null,
     daysProcessed: 0,
     prev60Close: createDashedCrossState("prev60Close"),
@@ -2738,9 +2746,9 @@ async function runDashedCrossBacktest(
     try {
       const parsed = JSON.parse(resumeJson) as Checkpoint;
       if (
-        parsed.version === 21 &&
-        parsed.prev60Close?.version === 20 &&
-        parsed.prev60WickTop?.version === 20 &&
+        parsed.version === 29 &&
+        parsed.prev60Close?.version === 29 &&
+        parsed.prev60WickTop?.version === 29 &&
         parsed.prev60Close?.levelMode === "prev60Close" &&
         parsed.prev60WickTop?.levelMode === "prev60WickTop"
       ) {
@@ -3056,13 +3064,10 @@ async function runDashedCrossBacktest(
           applyDashedCrossTick(state.prev60Close, tick);
           collectB(applyDashedCrossTick(state.prev60WickTop, tick), t);
         }
-        // End of the trading day: force-close a B position still
-        // open at the day session's end (13:30 boundary already
-        // handled inside the tick stream when the 13:30 tail's
-        // first tick arrived; this flush covers a day whose ticks
-        // end before any later segment reveals the boundary, and
-        // the final day of the data).
-        collectB(flushDashedCrossSessionEnd(state.prev60WickTop), 0);
+        // No session-end forced close (removed 2026-12-19): a B
+        // position still open at the trading day's end carries
+        // into the next day （跨盤續抱）; the checkpoint snapshot
+        // below preserves it exactly.
         state.lastDay = target.date;
         state.daysProcessed++;
         state.prev60Close.lastDay = target.date;
@@ -3093,6 +3098,682 @@ async function runDashedCrossBacktest(
   } finally {
     dashedCrossRunning = false;
     bComputeProgress = { ...bComputeProgress, active: false, currentDay: null };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// B組 MAXMA timeframe comparison (runBMaxMaGate60mAnalysis):
+// read-only analysis, tick by tick in original file row order
+// through the same loadDayCached pipeline (tick cache first,
+// downloadedDays counts actual downloads). Two B組 simulators
+// run side by side on the identical stream, both with NO
+// session-end forced close (positions carry across sessions/
+// days, 13:30 tail unrestricted) and every other current B
+// rule unchanged (bottom-fractal initial stop + +100
+// breakeven raise + ladder giveback): baselineDailyMaxMa =
+// the production definition (entry = tick cross up through
+// the daily MAXMA, fixed within the trading day),
+// variant60mMaxMa = test-only variant whose entry is instead
+// the tick cross up through its own 60m bucket's MAXMA
+// (MA5/10/20 over the completed non-empty 60m closes before
+// that bucket, fixed within the bucket, warm-up < 20 completed
+// 60m bars blocks; dashedcross.ts DashedCrossMaxMaGate).
+// Fixed throughDay (default 2026-12-18) so runs stay
+// comparable even after newer trading days import. Writes
+// nothing: no B trade markers, no B coverage, no checkpoint
+// row, no UI/default change — the resumable state is only the
+// returned JSON, passed back via `state`.
+// ---------------------------------------------------------------------------
+
+const bMaxMaGateAnalysisResultSchema = z.object({
+  done: z.boolean(),
+  busy: z.boolean(),
+  processedDaysThisCall: z.number(),
+  computedThroughDay: z.string().nullable(),
+  firstDay: z.string().nullable(),
+  /** Last catalog day at or before throughDay (the run's end). */
+  lastDay: z.string().nullable(),
+  throughDay: z.string(),
+  totalDays: z.number(),
+  /** Days actually downloaded this run (tick-cache misses). */
+  downloadedDays: z.number(),
+  error: z.string().nullable(),
+  /** JSON checkpoint; pass back as `state` to resume. */
+  state: z.string(),
+  /** Null when the call used compact=true (progress only). */
+  summary: z
+    .object({
+      /** Production B: entry = tick cross up through daily MAXMA, no forced close. */
+      baselineDailyMaxMa: dashedCrossSummarySchema,
+      /** Test-only B: entry = tick cross up through 60m MAXMA, no forced close. */
+      variant60mMaxMa: dashedCrossSummarySchema,
+    })
+    .nullable(),
+});
+type BMaxMaGateAnalysisResult = z.infer<
+  typeof bMaxMaGateAnalysisResultSchema
+>;
+
+let bMaxMaGateAnalysisRunning = false;
+
+async function runBMaxMaGate60mAnalysis(
+  db: Db,
+  args: {
+    throughDay: string;
+    budgetMs: number;
+    maxDays: number;
+    reset: boolean;
+    state: string | null;
+    compact: boolean;
+    omitState: boolean;
+  },
+): Promise<BMaxMaGateAnalysisResult> {
+  const catalogDays = await db
+    .select({ date: schema.catalog.date, fileId: schema.catalog.fileId })
+    .from(schema.catalog)
+    .where(
+      and(
+        eq(schema.catalog.status, "imported"),
+        lte(schema.catalog.date, args.throughDay),
+      ),
+    )
+    .orderBy(asc(schema.catalog.date));
+  const firstDay = catalogDays[0]?.date ?? null;
+  const lastDay = catalogDays[catalogDays.length - 1]?.date ?? null;
+
+  interface Checkpoint {
+    version: 1;
+    throughDay: string;
+    lastDay: string | null;
+    daysProcessed: number;
+    downloadedDays: number;
+    baselineDailyMaxMa: DashedCrossState;
+    variant60mMaxMa: DashedCrossState;
+  }
+  const freshCheckpoint = (): Checkpoint => ({
+    version: 1,
+    throughDay: args.throughDay,
+    lastDay: null,
+    daysProcessed: 0,
+    downloadedDays: 0,
+    baselineDailyMaxMa: createDashedCrossState("prev60WickTop"),
+    variant60mMaxMa: createDashedCrossState(
+      "prev60WickTop",
+      undefined,
+      undefined,
+      "60m",
+    ),
+  });
+  let state: Checkpoint = freshCheckpoint();
+  if (!args.reset && args.state) {
+    try {
+      const parsed = JSON.parse(args.state) as Checkpoint;
+      if (
+        parsed.version === 1 &&
+        parsed.throughDay === args.throughDay &&
+        parsed.baselineDailyMaxMa?.version === 29 &&
+        parsed.baselineDailyMaxMa?.levelMode === "prev60WickTop" &&
+        parsed.baselineDailyMaxMa?.maxMaGate === undefined &&
+        parsed.variant60mMaxMa?.version === 29 &&
+        parsed.variant60mMaxMa?.levelMode === "prev60WickTop" &&
+        parsed.variant60mMaxMa?.maxMaGate === "60m"
+      ) {
+        state = parsed;
+      }
+    } catch {
+      // Unusable checkpoint: start over rather than guess.
+    }
+  }
+  const result = (
+    processedDaysThisCall: number,
+    busy: boolean,
+    error: string | null,
+  ): BMaxMaGateAnalysisResult => ({
+    done: lastDay !== null && state.lastDay === lastDay,
+    busy,
+    processedDaysThisCall,
+    computedThroughDay: state.lastDay,
+    firstDay,
+    lastDay,
+    throughDay: args.throughDay,
+    totalDays: catalogDays.length,
+    downloadedDays: state.downloadedDays,
+    error,
+    state: args.omitState ? "" : JSON.stringify(state),
+    summary: args.compact
+      ? null
+      : {
+          baselineDailyMaxMa: summarizeDashedCross(
+            state.baselineDailyMaxMa,
+          ) as DashedCrossSummary,
+          variant60mMaxMa: summarizeDashedCross(
+            state.variant60mMaxMa,
+          ) as DashedCrossSummary,
+        },
+  });
+
+  if (bMaxMaGateAnalysisRunning) return result(0, true, null);
+  const startIdx = state.lastDay
+    ? catalogDays.findIndex((d) => d.date === state.lastDay) + 1
+    : 0;
+  if (state.lastDay && startIdx === 0) {
+    return result(
+      0,
+      false,
+      `checkpoint 日期 ${state.lastDay} 不在已匯入交易日清單（throughDay=${args.throughDay}），請 reset=true 重跑。`,
+    );
+  }
+  const pending = catalogDays.slice(startIdx, startIdx + args.maxDays);
+  if (pending.length === 0) return result(0, false, null);
+
+  bMaxMaGateAnalysisRunning = true;
+  try {
+    const deadline = Date.now() + args.budgetMs;
+    // Parallel cache-decode/download prefetch, sequential
+    // simulation (same shape as runDashedCrossBacktest).
+    const PREFETCH = 24;
+    type FetchOutcome =
+      | { ok: true; outcome: Awaited<ReturnType<typeof loadDayCached>> }
+      | { ok: false; error: string };
+    const fetches = new Map<number, Promise<FetchOutcome>>();
+    const controllers = new Map<number, AbortController>();
+    const startFetch = (i: number) => {
+      const target = pending[i];
+      if (!target || fetches.has(i)) return;
+      const controller = new AbortController();
+      controllers.set(i, controller);
+      fetches.set(
+        i,
+        (async (): Promise<FetchOutcome> => {
+          let lastError = "未知錯誤";
+          for (let attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) {
+              await new Promise((r) => setTimeout(r, attempt * 4000));
+            }
+            if (controller.signal.aborted) {
+              return { ok: false, error: "已取消" };
+            }
+            try {
+              const outcome = await loadDayCached(
+                db,
+                target.date,
+                target.fileId,
+                { signal: controller.signal },
+              );
+              return { ok: true, outcome };
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+              if (controller.signal.aborted) break;
+              if (/配額|quota/i.test(lastError)) break;
+            }
+          }
+          return { ok: false, error: lastError };
+        })(),
+      );
+    };
+    for (let i = 0; i < Math.min(PREFETCH, pending.length); i++) {
+      startFetch(i);
+    }
+
+    let processedDays = 0;
+    let error: string | null = null;
+    try {
+      for (let i = 0; i < pending.length; i++) {
+        if (processedDays > 0 && Date.now() >= deadline) break;
+        const target = pending[i];
+        if (!target) break;
+        startFetch(i + PREFETCH);
+        const fetched = await fetches.get(i);
+        fetches.delete(i);
+        controllers.delete(i);
+        const outcome = fetched && fetched.ok ? fetched.outcome : null;
+        if (!outcome) {
+          error = `${target.date} tick 載入失敗（${fetched && !fetched.ok ? fetched.error : "未知錯誤"}），停在此日之前，可重試續跑。`;
+          break;
+        }
+        if (outcome.kind === "fake") {
+          error = `${target.date} tick 檔案異常（非交易日假檔案），停在此日之前。`;
+          break;
+        }
+        if (!outcome.fromTickCache) state.downloadedDays++;
+        const dayBaseS = epochDayOfDay(target.date) * SESSION_MINUTES;
+        for (let t = 0; t < outcome.tickTs.length; t++) {
+          const ts = outcome.tickTs[t] ?? 0;
+          const price = outcome.tickP[t] ?? 0;
+          const offset = Math.max(0, sessionOffsetFromTs(ts));
+          const tick = {
+            ts,
+            day: target.date,
+            price,
+            bucketS5: dayBaseS + Math.floor(offset / 5) * 5,
+            bucketS60: dayBaseS + Math.floor(offset / 60) * 60,
+            dayTickIdx: t,
+          };
+          if (t % 20000 === 19999) {
+            await new Promise((r) => setTimeout(r, 0));
+          }
+          applyDashedCrossTick(state.baselineDailyMaxMa, tick);
+          applyDashedCrossTick(state.variant60mMaxMa, tick);
+        }
+        state.lastDay = target.date;
+        state.daysProcessed++;
+        state.baselineDailyMaxMa.lastDay = target.date;
+        state.baselineDailyMaxMa.daysProcessed = state.daysProcessed;
+        state.variant60mMaxMa.lastDay = target.date;
+        state.variant60mMaxMa.daysProcessed = state.daysProcessed;
+        processedDays++;
+      }
+    } finally {
+      for (const controller of controllers.values()) controller.abort();
+    }
+    return result(processedDays, false, error);
+  } finally {
+    bMaxMaGateAnalysisRunning = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// B組 exit/entry improvement variants (runBExitEntryVariantsAnalysis):
+// read-only analysis, tick by tick in original file row order
+// through the same loadDayCached pipeline (tick cache first,
+// downloadedDays counts actual downloads). Twelve B組
+// simulators run side by side on the identical stream, each
+// changing exactly ONE lever from the current production B
+// definition (entry = tick cross up through the daily MAXMA;
+// exit = bottom-fractal initial stop + +100 breakeven raise +
+// ladder giveback arming at maximum +200; no session-end
+// forced close):
+// - baseline: the production definition, unchanged.
+// - stopFloor50 / stopFloor60 / stopFloor100: initial stop =
+//   min(baseline stop, entry - 50 / 60 / 100).
+// - ladderEarly100 / ladderEarly150: the whole ladder shifts
+//   earlier (arms at maximum >= 100 / 150 keeping 25%, +5
+//   points per further +100, cap 95%); stop and the +100
+//   breakeven raise unchanged (early100: the +100 tick arms
+//   the ladder, giveback level entry + 25, and raises the
+//   breakeven stop together).
+// - breakeven50 / breakeven150: breakeven raise trigger
+//   +50 / +150 tick profit instead of +100.
+// - entryBuffer20 / entryBuffer50: entry crosses up through
+//   daily MAXMA + 20 / +50 (previous tick <= MAXMA + buffer,
+//   this tick > MAXMA + buffer, same fixed daily MAXMA).
+// - entry60mMaxMa: entry crosses up through the tick's own
+//   60m bucket MAXMA instead of the daily MAXMA.
+// - exitMinMaOnly: the ONLY exit is a holding tick strictly
+//   below the daily MINMA = min(MA5, MA10, MA20) over the
+//   completed trading-day closes before the tick's day
+//   (fixed within the day, state-triggered; exactly at MINMA
+//   holds) — no initial stop, breakeven raise or ladder;
+//   exits are named "stop" in byReason.
+// Fixed throughDay (default 2026-12-18) so runs stay
+// comparable even after newer trading days import. Writes
+// nothing: no B trade markers, no B coverage, no checkpoint
+// row, no UI/default change — the resumable state is the
+// returned JSON, passed back via `state` (also kept in
+// server memory, like runDashedCrossBacktest's in-memory
+// checkpoint, so chunked calls with state=null resume where
+// the last chunk stopped; reset=true starts over).
+// ---------------------------------------------------------------------------
+
+const bExitEntryVariantKeys = [
+  "baseline",
+  "stopFloor50",
+  "stopFloor60",
+  "stopFloor100",
+  "ladderEarly100",
+  "ladderEarly150",
+  "breakeven50",
+  "breakeven150",
+  "entryBuffer20",
+  "entryBuffer50",
+  "entry60mMaxMa",
+  "exitMinMaOnly",
+] as const;
+type BExitEntryVariantKey = (typeof bExitEntryVariantKeys)[number];
+
+function createBExitEntryVariantState(
+  key: BExitEntryVariantKey,
+): DashedCrossState {
+  switch (key) {
+    case "stopFloor50":
+      return createDashedCrossState("prev60WickTop", "floor50");
+    case "stopFloor60":
+      return createDashedCrossState("prev60WickTop", "floor60");
+    case "stopFloor100":
+      return createDashedCrossState("prev60WickTop", "floor100");
+    case "ladderEarly100":
+      return createDashedCrossState("prev60WickTop", "baseline", "none", "daily", {
+        ladderVariant: "early100",
+      });
+    case "ladderEarly150":
+      return createDashedCrossState("prev60WickTop", "baseline", "none", "daily", {
+        ladderVariant: "early150",
+      });
+    case "breakeven50":
+      return createDashedCrossState("prev60WickTop", "baseline", "none", "daily", {
+        breakevenTrigger: 50,
+      });
+    case "breakeven150":
+      return createDashedCrossState("prev60WickTop", "baseline", "none", "daily", {
+        breakevenTrigger: 150,
+      });
+    case "entryBuffer20":
+      return createDashedCrossState("prev60WickTop", "baseline", "none", "daily", {
+        entryBufferPoints: 20,
+      });
+    case "entryBuffer50":
+      return createDashedCrossState("prev60WickTop", "baseline", "none", "daily", {
+        entryBufferPoints: 50,
+      });
+    case "entry60mMaxMa":
+      return createDashedCrossState("prev60WickTop", "baseline", "none", "60m");
+    case "exitMinMaOnly":
+      return createDashedCrossState("prev60WickTop", "baseline", "none", "daily", {
+        exitVariant: "minMaOnly",
+      });
+    case "baseline":
+      return createDashedCrossState("prev60WickTop");
+  }
+}
+
+/** A resumed state must carry exactly its variant's lever. */
+function bExitEntryVariantStateMatches(
+  key: BExitEntryVariantKey,
+  s: DashedCrossState | undefined,
+): boolean {
+  if (!s || s.version !== 29 || s.levelMode !== "prev60WickTop") return false;
+  const plain =
+    (s.stopVariant === undefined || s.stopVariant === "baseline") &&
+    s.ladderVariant === undefined &&
+    s.breakevenTrigger === undefined &&
+    s.entryBufferPoints === undefined &&
+    s.exitVariant === undefined &&
+    s.maxMaGate === undefined;
+  switch (key) {
+    case "baseline":
+      return plain;
+    case "stopFloor50":
+      return s.stopVariant === "floor50";
+    case "stopFloor60":
+      return s.stopVariant === "floor60";
+    case "stopFloor100":
+      return s.stopVariant === "floor100";
+    case "ladderEarly100":
+      return s.ladderVariant === "early100";
+    case "ladderEarly150":
+      return s.ladderVariant === "early150";
+    case "breakeven50":
+      return s.breakevenTrigger === 50;
+    case "breakeven150":
+      return s.breakevenTrigger === 150;
+    case "entryBuffer20":
+      return s.entryBufferPoints === 20;
+    case "entryBuffer50":
+      return s.entryBufferPoints === 50;
+    case "entry60mMaxMa":
+      return s.maxMaGate === "60m";
+    case "exitMinMaOnly":
+      return s.exitVariant === "minMaOnly";
+  }
+}
+
+const bExitEntryVariantsResultSchema = z.object({
+  done: z.boolean(),
+  busy: z.boolean(),
+  processedDaysThisCall: z.number(),
+  computedThroughDay: z.string().nullable(),
+  firstDay: z.string().nullable(),
+  /** Last catalog day at or before throughDay (the run's end). */
+  lastDay: z.string().nullable(),
+  throughDay: z.string(),
+  totalDays: z.number(),
+  /** Days actually downloaded this run (tick-cache misses). */
+  downloadedDays: z.number(),
+  error: z.string().nullable(),
+  /** JSON checkpoint; pass back as `state` to resume. */
+  state: z.string(),
+  /** Null when the call used compact=true (progress only). */
+  summary: z
+    .object({
+      baseline: dashedCrossSummarySchema,
+      stopFloor50: dashedCrossSummarySchema,
+      stopFloor60: dashedCrossSummarySchema,
+      stopFloor100: dashedCrossSummarySchema,
+      ladderEarly100: dashedCrossSummarySchema,
+      ladderEarly150: dashedCrossSummarySchema,
+      breakeven50: dashedCrossSummarySchema,
+      breakeven150: dashedCrossSummarySchema,
+      entryBuffer20: dashedCrossSummarySchema,
+      entryBuffer50: dashedCrossSummarySchema,
+      entry60mMaxMa: dashedCrossSummarySchema,
+      exitMinMaOnly: dashedCrossSummarySchema,
+    })
+    .nullable(),
+});
+type BExitEntryVariantsResult = z.infer<
+  typeof bExitEntryVariantsResultSchema
+>;
+
+let bExitEntryVariantsRunning = false;
+// In-memory checkpoint (JSON snapshot at each completed
+// chunk), so chunked calls resume without the caller
+// passing the state back; never written to the database.
+let bExitEntryVariantsMemoryJson: string | null = null;
+
+async function runBExitEntryVariantsAnalysis(
+  db: Db,
+  args: {
+    throughDay: string;
+    budgetMs: number;
+    maxDays: number;
+    reset: boolean;
+    state: string | null;
+    compact: boolean;
+    omitState: boolean;
+  },
+): Promise<BExitEntryVariantsResult> {
+  const catalogDays = await db
+    .select({ date: schema.catalog.date, fileId: schema.catalog.fileId })
+    .from(schema.catalog)
+    .where(
+      and(
+        eq(schema.catalog.status, "imported"),
+        lte(schema.catalog.date, args.throughDay),
+      ),
+    )
+    .orderBy(asc(schema.catalog.date));
+  const firstDay = catalogDays[0]?.date ?? null;
+  const lastDay = catalogDays[catalogDays.length - 1]?.date ?? null;
+
+  interface Checkpoint {
+    version: 1;
+    throughDay: string;
+    lastDay: string | null;
+    daysProcessed: number;
+    downloadedDays: number;
+    variants: Record<BExitEntryVariantKey, DashedCrossState>;
+  }
+  const freshCheckpoint = (): Checkpoint => ({
+    version: 1,
+    throughDay: args.throughDay,
+    lastDay: null,
+    daysProcessed: 0,
+    downloadedDays: 0,
+    variants: Object.fromEntries(
+      bExitEntryVariantKeys.map((key) => [
+        key,
+        createBExitEntryVariantState(key),
+      ]),
+    ) as Record<BExitEntryVariantKey, DashedCrossState>,
+  });
+  let state: Checkpoint = freshCheckpoint();
+  const resumeJson = args.reset
+    ? null
+    : (args.state ?? bExitEntryVariantsMemoryJson);
+  if (resumeJson) {
+    try {
+      const parsed = JSON.parse(resumeJson) as Checkpoint;
+      if (
+        parsed.version === 1 &&
+        parsed.throughDay === args.throughDay &&
+        bExitEntryVariantKeys.every((key) =>
+          bExitEntryVariantStateMatches(key, parsed.variants?.[key]),
+        )
+      ) {
+        state = parsed;
+      }
+    } catch {
+      // Unusable checkpoint: start over rather than guess.
+    }
+  }
+  const variantStates = bExitEntryVariantKeys.map(
+    (key) => state.variants[key],
+  );
+  const result = (
+    processedDaysThisCall: number,
+    busy: boolean,
+    error: string | null,
+  ): BExitEntryVariantsResult => ({
+    done: lastDay !== null && state.lastDay === lastDay,
+    busy,
+    processedDaysThisCall,
+    computedThroughDay: state.lastDay,
+    firstDay,
+    lastDay,
+    throughDay: args.throughDay,
+    totalDays: catalogDays.length,
+    downloadedDays: state.downloadedDays,
+    error,
+    state: args.omitState ? "" : JSON.stringify(state),
+    summary: args.compact
+      ? null
+      : (Object.fromEntries(
+          bExitEntryVariantKeys.map((key) => [
+            key,
+            summarizeDashedCross(state.variants[key]),
+          ]),
+        ) as BExitEntryVariantsResult["summary"]),
+  });
+
+  if (bExitEntryVariantsRunning) return result(0, true, null);
+  const startIdx = state.lastDay
+    ? catalogDays.findIndex((d) => d.date === state.lastDay) + 1
+    : 0;
+  if (state.lastDay && startIdx === 0) {
+    return result(
+      0,
+      false,
+      `checkpoint 日期 ${state.lastDay} 不在已匯入交易日清單（throughDay=${args.throughDay}），請 reset=true 重跑。`,
+    );
+  }
+  const pending = catalogDays.slice(startIdx, startIdx + args.maxDays);
+  if (pending.length === 0) return result(0, false, null);
+
+  bExitEntryVariantsRunning = true;
+  try {
+    const deadline = Date.now() + args.budgetMs;
+    // Parallel cache-decode/download prefetch, sequential
+    // simulation (same shape as runBMaxMaGate60mAnalysis).
+    const PREFETCH = 24;
+    type FetchOutcome =
+      | { ok: true; outcome: Awaited<ReturnType<typeof loadDayCached>> }
+      | { ok: false; error: string };
+    const fetches = new Map<number, Promise<FetchOutcome>>();
+    const controllers = new Map<number, AbortController>();
+    const startFetch = (i: number) => {
+      const target = pending[i];
+      if (!target || fetches.has(i)) return;
+      const controller = new AbortController();
+      controllers.set(i, controller);
+      fetches.set(
+        i,
+        (async (): Promise<FetchOutcome> => {
+          let lastError = "未知錯誤";
+          for (let attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) {
+              await new Promise((r) => setTimeout(r, attempt * 4000));
+            }
+            if (controller.signal.aborted) {
+              return { ok: false, error: "已取消" };
+            }
+            try {
+              const outcome = await loadDayCached(
+                db,
+                target.date,
+                target.fileId,
+                { signal: controller.signal },
+              );
+              return { ok: true, outcome };
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+              if (controller.signal.aborted) break;
+              if (/配額|quota/i.test(lastError)) break;
+            }
+          }
+          return { ok: false, error: lastError };
+        })(),
+      );
+    };
+    for (let i = 0; i < Math.min(PREFETCH, pending.length); i++) {
+      startFetch(i);
+    }
+
+    let processedDays = 0;
+    let error: string | null = null;
+    try {
+      for (let i = 0; i < pending.length; i++) {
+        if (processedDays > 0 && Date.now() >= deadline) break;
+        const target = pending[i];
+        if (!target) break;
+        startFetch(i + PREFETCH);
+        const fetched = await fetches.get(i);
+        fetches.delete(i);
+        controllers.delete(i);
+        const outcome = fetched && fetched.ok ? fetched.outcome : null;
+        if (!outcome) {
+          error = `${target.date} tick 載入失敗（${fetched && !fetched.ok ? fetched.error : "未知錯誤"}），停在此日之前，可重試續跑。`;
+          break;
+        }
+        if (outcome.kind === "fake") {
+          error = `${target.date} tick 檔案異常（非交易日假檔案），停在此日之前。`;
+          break;
+        }
+        if (!outcome.fromTickCache) state.downloadedDays++;
+        const dayBaseS = epochDayOfDay(target.date) * SESSION_MINUTES;
+        for (let t = 0; t < outcome.tickTs.length; t++) {
+          const ts = outcome.tickTs[t] ?? 0;
+          const price = outcome.tickP[t] ?? 0;
+          const offset = Math.max(0, sessionOffsetFromTs(ts));
+          const tick = {
+            ts,
+            day: target.date,
+            price,
+            bucketS5: dayBaseS + Math.floor(offset / 5) * 5,
+            bucketS60: dayBaseS + Math.floor(offset / 60) * 60,
+            dayTickIdx: t,
+          };
+          if (t % 20000 === 19999) {
+            await new Promise((r) => setTimeout(r, 0));
+          }
+          for (const variantState of variantStates) {
+            applyDashedCrossTick(variantState, tick);
+          }
+        }
+        state.lastDay = target.date;
+        state.daysProcessed++;
+        for (const variantState of variantStates) {
+          variantState.lastDay = target.date;
+          variantState.daysProcessed = state.daysProcessed;
+        }
+        processedDays++;
+      }
+    } finally {
+      for (const controller of controllers.values()) controller.abort();
+    }
+    bExitEntryVariantsMemoryJson = JSON.stringify(state);
+    return result(processedDays, false, error);
+  } finally {
+    bExitEntryVariantsRunning = false;
   }
 }
 
@@ -3416,25 +4097,26 @@ async function runTurtleBacktest(
 }
 
 // ---------------------------------------------------------------------------
-// B組交易點 (getBTradePoints): entry/exit markers for the B variant
-// (prev60WickTop key-bar pending entry, giveback take-profit,
-// session-end forced close night 05:00 / day 13:30) on
+// B組交易點 (getBTradePoints): entry/exit markers for the B
+// variant (entry = tick cross up through the daily MAXMA only,
+// ladder giveback take-profit, no session-end forced close) on
 // the 5m chart. Trades are computed by the full-history tick
-// stream (runDashedCrossBacktest, same download/parse pipeline and
-// simulator as the backtest) from the first trading day forward,
-// chunked and resumable via per-day checkpoints, and cached in
-// b_trade_points / b_trade_coverage; the chart queries only the
-// visible range. A mid-history warm-up reset is no longer provably
-// exact under the giveback take-profit — an unknown pre-segment
-// position whose maximum profit is large can stay open through any
-// bounded warm-up — so the stream advances in the BACKGROUND in
-// bounded chunks (kickBBackgroundAdvance, kicked by chart reads,
-// progress polls and prewarm hand-off; no periodic schedule) and
-// chart reads only ever read the cache and report
-// progress; a read never computes inside the request, so it cannot
-// time out or starve the lightweight 前60K query. The
-// previous-definition cache was purged by migration 0030 so markers
-// never mix definitions.
+// stream (runDashedCrossBacktest, same download/parse pipeline
+// and simulator as the backtest) from the first trading day
+// forward, chunked and resumable via per-day checkpoints, and
+// cached in b_trade_points / b_trade_coverage; the chart
+// queries only the visible range. A mid-history warm-up reset
+// is not provably exact under the giveback take-profit — an
+// unknown pre-segment position whose maximum profit is large
+// can stay open through any bounded warm-up — so the stream
+// advances in the BACKGROUND in bounded chunks
+// (kickBBackgroundAdvance, kicked by chart reads, progress
+// polls and prewarm hand-off; no periodic schedule) and chart
+// reads only ever read the cache and report progress; a read
+// never computes inside the request, so it cannot time out or
+// starve the lightweight 前60K query. The previous-definition
+// cache was purged by migration 0039 (daily-MAXMA-cross-only
+// entry) so markers never mix definitions.
 // ---------------------------------------------------------------------------
 
 const bTradePointSchema = z.object({
@@ -3738,7 +4420,7 @@ async function backfillBMaxProfitDay(
       throw new Error(`${day} 前一交易日 ${prevRow.date} 無B checkpoint，無法exact重播`);
     }
     const parsed = JSON.parse(cov.stateJson) as DashedCrossState;
-    if (parsed.version !== 20 || parsed.levelMode !== "prev60WickTop") {
+    if (parsed.version !== 29 || parsed.levelMode !== "prev60WickTop") {
       throw new Error(`${prevRow.date} B checkpoint 版本不符（version=${parsed.version}）`);
     }
     state = parsed;
@@ -3780,7 +4462,6 @@ async function backfillBMaxProfitDay(
       }),
     );
   }
-  collect(flushDashedCrossSessionEnd(state));
   let updated = 0;
   const mismatches: string[] = [];
   for (const e of closed) {
@@ -4449,7 +5130,7 @@ export const Actions = {
 
   runPrev60DashedCrossBacktest: defineAction({
     description:
-      "全期真實逐tick回測只做多1口（不改UI/預設策略；同時逐日寫入B交易點快取與checkpoint供5分K標記）、兩組並列同串流——(A) prev60Close：空手時5K tick向上穿透前60K收盤虛線買入（前tick<=虛線且當tick>虛線；虛線=前一根已完成60K收盤、當根60K bucket內固定，與5分K圖白色虛線同定義），停損=進場當下該根5K已形成低點（持倉tick<=停損出場），5K收盤<MIN(MA5,MA10,MA20)（MA以5K收盤計含該根、連續序列不跨日重置、暖身20根，暖身期可進場但無收盤出場）後以次一tick出場，收盤出場在揭示tick優先於停損。(B) prev60WickTop（2026-12-17進場更正）：關鍵K=5K盤中tick向上穿透前60K下影線頂端min(open,close)（前tick<=頂端<當tick，頂端為青色帶上緣）且該5K收盤>頂端且關鍵K收盤價>關鍵K開盤價（收<=開不算關鍵K），且（2026-12-18改）關鍵K所在60K的前一根60K收盤價<前前一根60K最低價、且距離（前前60K最低−前60K收盤）>前60K下影線長度（min（前60K開，收）−前60K低）才接受訊號（任一等於/不成立或無前前根皆不接受、需等下一個關鍵K）；關鍵K確認後不直接進場，空手且無待進場訊號才掛待進場訊號（待進場期間不接受新關鍵K），從下一根5K起tick由下向上穿過關鍵K收盤價（前tick<=關鍵K收盤<當tick）才以該tick買入，進場前tick先<=關鍵K完整最低價則訊號取消；停損（2026-12-18改底分型低、2026-12-19改高於進場價時用關鍵K低）：初始停損=進場觸發tick所在5K之前最近一個已確認底分型的低點價（5K底分型沿用介面分型定義：連續非空已完成5K序列、空bucket跳過跨日跨盤不重置，L<前L且H<前H形成暫時底分型記前H、後續H>前H且L未破底才確認、L先破底則取代並依掃描規則定新前H或放棄、相鄰底分型範圍重疊合併保留較低者；確認K須在進場K之前，待進場期間確認者計入、進場K當根或之後確認者不計，不偷看；底分型低>進場價時改用關鍵K完整最低價並計initialStopKeyLowAboveEntryEntries，底分型低=進場價照底分型低，尚無已確認底分型時退用關鍵K完整最低價並計initialStopFallbackEntries；初始停損不高於進場價，等於進場價時進場tick本身不出場、次一持倉tick<=停損即出場）；持倉tick浮盈達100點（tick>=進場價+100，2026-12-18改，取代獲利+300拉到進場+100）後停損拉高到進場價（不賠/保本）並維持（僅當高於初始停損時、初始停損已=進場價不變），恰好+100即拉，保本出場以tick<=進場價成交（跳空跨過可能低於進場價）；持倉tick<=停損出場，進場前訊號取消條件先跌至關鍵K最低價不變，停利（2026-12-18改階梯回吐，取代最大獲利達300縮水至70%）：追蹤持倉期間tick最大獲利（最高tick-進場價），依目前最大獲利所在階梯保留比例出場——最大獲利>=600時當tick獲利<=最大獲利×90%（回吐10%）出場、>=400時<=最大獲利×70%（回吐30%）出場、>=200時<=最大獲利×50%（回吐50%）出場，最大獲利成長跨階梯時保留比例隨之提高；最大獲利未達200前只看停損。停損/停利先到先出（同tick跳空跨兩線以較高價位者命名，停利線=進場價+最大獲利×保留比例>=進場+100恆高於保本停損進場價，故最大獲利達200後停利先出、保本停損出場只發生在最大獲利介於+100到+200之間，初始停損不高於進場價、不會高於停利線，同高以停損命名）；盤別強制平倉（2026-12-18新增，僅B組）：夜盤05:00與日盤13:30收盤時仍持倉，以該盤最後一筆tick價強制平倉（日盤為13:30前最後一筆tick，exitReason=nightSessionEnd夜盤強制/daySessionEnd日盤強制，與停損/停利區分；該盤最後一tick已停損/停利出場者維持原原因），強制平倉後該盤不再進場也不掛待進場訊號、換盤（夜→日、日→夜）才恢復接受訊號（13:30後日盤尾段一律不進場不掛訊號，待進場訊號跨盤保留照現行、取消條件不變），同tick不進出，出場或取消後需新關鍵K（穿透tick在出場/取消之後）才再掛訊號。摘要另含signalsArmed/signalsCancelled/keyBarsRejectedPrev60Filter（僅因前60K收<前前60K低且距離>前60K下影線條件不成立被拒的關鍵K數）/stopRaises（浮盈+100拉不賠次數）/raisedStopExits與raisedStopGross（保本出場筆數與毛損益）/pendingSignal（期末待進場訊號）/avgInitialStopDistance與min/maxInitialStopDistance（B組初始停損距離=進場價−實際初始停損，平均/最小/最大）/initialStopAtOrAboveEntry（初始停損>=進場價的進場筆數，現行只可能等於）/initialStopFallbackEntries（無已確認底分型退用關鍵K低的進場筆數）/initialStopKeyLowAboveEntryEntries（最近底分型低>進場價而改用關鍵K低的進場筆數）。兩組兩tick皆與當tick生效線/門檻比，跨日跳空計入。口徑：介面原始檔案tick順序、近月最小到期、已匯入全期交易日、成本每邊2點；勝率以毛損益>0計（另附淨勝率），分段/逐年以出場日歸屬，期末未平倉另報浮動損益不計入已平倉。分批checkpoint續跑：budgetMs/maxDays 控制單次量，state 回傳JSON checkpoint（伺服器記憶體與資料庫亦保留，重啟後自動續跑），reset=true 從頭；done=true 為全期跑完，新交易日匯入後再呼叫只補算新日。",
+      "全期真實逐tick回測只做多1口（不改UI/預設策略；同時逐日寫入B交易點快取與checkpoint供5分K標記）、兩組並列同串流——(A) prev60Close：空手時5K tick向上穿透前60K收盤虛線買入（前tick<=虛線且當tick>虛線；虛線=前一根已完成60K收盤、當根60K bucket內固定，與5分K圖白色虛線同定義），停損=進場當下該根5K已形成低點（持倉tick<=停損出場），5K收盤<MIN(MA5,MA10,MA20)（MA以5K收盤計含該根、連續序列不跨日重置、暖身20根，暖身期可進場但無收盤出場）後以次一tick出場，收盤出場在揭示tick優先於停損。(B) prev60WickTop（舊名；2026-12-19改只用tick上穿日K MAXMA進場）：空手時tick由下向上穿過日K MAXMA才以該tick買入（前tick<=日K MAXMA且當tick>日K MAXMA，兩者皆與當tick交易日生效的MAXMA比；日K MAXMA=max(MA5,MA10,MA20)，MA以該交易日之前已完成日K收盤計（前一交易日收盤含入、日K收盤=該交易日最後一筆近月tick價）、當日固定門檻，暖身不足20個已完成交易日不進場；關鍵K/進場過濾/平均價進場/待進場訊號/新訊號取代已全移除，站在MAXMA上方不進場、出場後需重新上穿才再進場，跨日跳空上穿計入（前tick為前一交易日最後一筆、與新交易日MAXMA比））；停損：初始停損=進場tick所在5K之前最近一個已確認底分型的低點價（5K底分型沿用介面分型定義：連續非空已完成5K序列、空bucket跳過跨日跨盤不重置，L<前L且H<前H形成暫時底分型記前H、後續H>前H且L未破底才確認、L先破底則取代並依掃描規則定新前H或放棄、相鄰底分型範圍重疊合併保留較低者；確認K須在進場K之前，進場K當根或之後確認者不計，不偷看；底分型低>進場價時改用進場當根5K已形成低點（含進場tick）並計initialStopKeyLowAboveEntryEntries，底分型低=進場價照底分型低，尚無已確認底分型時退用進場當根5K已形成低點並計initialStopFallbackEntries；初始停損不高於進場價，等於進場價時進場tick本身不出場、次一持倉tick<=停損即出場）；持倉tick浮盈達100點（tick>=進場價+100）後停損拉高到進場價（不賠/保本）並維持（僅當高於初始停損時、初始停損已=進場價不變），恰好+100即拉，保本出場以tick<=進場價成交（跳空跨過可能低於進場價）；持倉tick<=停損出場，停利（階梯回吐）：追蹤持倉期間tick最大獲利（最高tick-進場價），依目前最大獲利所在階梯保留比例出場——最大獲利>=200保留25%、>=300保留30%、>=400保留35%、>=500保留40%、>=600保留45%，每+100保留比例+5%上限95%（最大獲利>=1600達95%），當tick獲利<=最大獲利×保留比例即出場，最大獲利成長跨階梯時保留比例隨之提高；最大獲利未達200前只看停損。停損/停利先到先出（同tick跳空跨兩線以較高價位者命名，停利線=進場價+最大獲利×保留比例>=進場+50恆高於保本停損進場價，故最大獲利達200後停利先出、保本停損出場只發生在最大獲利介於+100到+200之間，初始停損不高於進場價、不會高於停利線，同高以停損命名）；換盤強制平倉已關掉：夜盤05:00/日盤13:30不再強制平倉，持倉跨盤跨日續抱至停損/停利出場，13:30後日盤尾段照常進場（exitReason只剩stop停損/takeProfitGiveback停利回吐，舊nightSessionEnd/daySessionEnd不再產生、byReason恆0），同tick不進出。摘要另含signalsArmed/signalsCancelled/entryCrossBlockedMaxMa/signalsReplaced/avgEntrySignalsArmed/avgPriceEntries/keyBarsRejectedPrev60Filter/pendingSignal（皆舊關鍵K定義遺留欄位、恆0/null）/stopRaises（浮盈+100拉不賠次數）/raisedStopExits與raisedStopGross（保本出場筆數與毛損益）/avgInitialStopDistance與min/maxInitialStopDistance（B組初始停損距離=進場價−實際初始停損，平均/最小/最大）/initialStopAtOrAboveEntry（初始停損>=進場價的進場筆數，現行只可能等於）/initialStopFallbackEntries（無已確認底分型退用進場當根5K低的進場筆數）/initialStopKeyLowAboveEntryEntries（最近底分型低>進場價而改用進場當根5K低的進場筆數）。口徑：介面原始檔案tick順序、近月最小到期、已匯入全期交易日、成本每邊2點；勝率以毛損益>0計（另附淨勝率），分段/逐年以出場日歸屬，期末未平倉另報浮動損益不計入已平倉。分批checkpoint續跑：budgetMs/maxDays 控制單次量，state 回傳JSON checkpoint（伺服器記憶體與資料庫亦保留，重啟後自動續跑），reset=true 從頭；done=true 為全期跑完，新交易日匯入後再呼叫只補算新日。",
     request: z.object({
       budgetMs: z.number().int().min(1000).max(540000).default(480000),
       maxDays: z.number().int().min(1).max(5000).default(5000),
@@ -4462,6 +5143,50 @@ export const Actions = {
     async handler(ctx, args): Promise<DashedCrossResult> {
       const db = ctx.db<typeof schema>();
       return runDashedCrossBacktest(db, args);
+    },
+  }),
+
+  runBMaxMaGate60mAnalysis: defineAction({
+    description:
+      "唯讀分析（不改UI/預設/B交易點快取/checkpoint，僅回傳JSON state供續跑）：B組進場MAXMA週期對照全期真實逐tick，同串流平行跑兩組。兩組其餘B定義完全相同（初始停損進場當根5K之前最近底分型低、高於進場價或無底分型改進場當根5K已形成低＋浮盈+100拉不賠＋階梯停利最大浮盈200保留25%、每+100保留+5%上限95%＋無日/夜盤強制平倉跨盤跨日續抱、13:30尾段照常進場）；唯一差別為進場穿越的MAXMA：基準組tick上穿日K MAXMA買入（前tick<=MAXMA且當tick>MAXMA，MA5/10/20最大值、以該交易日之前已完成日K收盤計含前一交易日、當日固定、暖身<20交易日不進場），變體組改tick上穿所在60K的MAXMA買入（前tick<=MAXMA且當tick>MAXMA，MA5/10/20最大值、以該60K之前已完成非空60K收盤計、空bucket跳過、當根60K內固定、暖身<20根60K不進場）。口徑：介面原始檔案tick順序、近月最小到期、讀tick快取（downloadedDays為實際下載天數、快取齊全應為0）、資料固定至throughDay（預設2026-12-18）、成本每邊2點、勝率毛損益>0、已實現淨回撤、分段/逐年以出場日歸屬、期末未平倉另報不計入已平倉（pendingSignal恆null）。分批續跑：budgetMs/maxDays控制單次量、state回傳JSON checkpoint（不寫資料庫）、reset=true從頭、done=true為跑至throughDay。",
+    request: z.object({
+      throughDay: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .default("2026-12-18"),
+      budgetMs: z.number().int().min(1000).max(540000).default(480000),
+      maxDays: z.number().int().min(1).max(5000).default(5000),
+      reset: z.boolean().default(false),
+      state: z.string().nullable().default(null),
+      compact: z.boolean().default(false),
+      omitState: z.boolean().default(false),
+    }),
+    response: bMaxMaGateAnalysisResultSchema,
+    async handler(ctx, args): Promise<BMaxMaGateAnalysisResult> {
+      const db = ctx.db<typeof schema>();
+      return runBMaxMaGate60mAnalysis(db, args);
+    },
+  }),
+
+  runBExitEntryVariantsAnalysis: defineAction({
+    description:
+      "唯讀分析（不改UI/預設/B交易點快取/checkpoint，僅回傳JSON state供續跑）：B組改善變體逐項隔離全期真實逐tick，同串流平行跑12組，每組只改一個槓桿、其餘與現行B完全相同（現行：進場只用tick上穿日K MAXMA買入（前tick<=MAXMA且當tick>MAXMA，MAXMA=MA5/10/20最大值、以該交易日之前已完成日K收盤計含前一交易日、當日固定、暖身<20交易日不進場，站在上方不進場、出場後需重新上穿）；出場=初始停損進場當根5K之前最近底分型低（高於進場價或無底分型改進場當根5K已形成低）＋浮盈+100拉不賠（停損拉到進場價）＋階梯停利（最大浮盈200保留25%、每+100保留+5%上限95%，浮盈縮水至最大浮盈×保留比例出場）＋無日/夜盤強制平倉跨盤跨日續抱）。12組：baseline現行基準；stopFloor50/60/100初始停損價=min（現行停損價，進場價-50/60/100）；ladderEarly100/150階梯整條提早（最大浮盈100/150保留25%、之後每+100保留+5%上限95%，即100→25%/200→30%/300→35%或150→25%/250→30%/350→35%，停損與+100拉不賠不變，early100浮盈達+100同時觸發拉不賠與階梯保留25%（回吐線=進場+25））；breakeven50/150拉不賠觸發改浮盈+50/+150（階梯仍200啟動）；entryBuffer20/50進場改tick上穿日K MAXMA+20/+50（前tick<=MAXMA+緩衝且當tick>MAXMA+緩衝，同一固定日K MAXMA）；entry60mMaxMa進場改tick上穿所在60K的MAXMA（MA5/10/20最大值、以該60K之前已完成非空60K收盤計、空bucket跳過、當根60K內固定、暖身<20根60K不進場）；exitMinMaOnly出場改為只看tick跌破日K MINMA（持倉tick<當日MINMA=min(MA5,MA10,MA20)（以該交易日之前已完成日K收盤計含前一交易日、當日固定）即以該tick出場，狀態觸發、等於MINMA不走、跳空跌破或換日MINMA跳到價上方以第一筆符合tick出場；無初始停損/拉不賠/階梯停利，出場在byReason計入stop）。口徑：介面原始檔案tick順序、近月最小到期、讀tick快取（downloadedDays為實際下載天數、快取齊全應為0）、資料固定至throughDay（預設2026-12-18）、成本每邊2點、勝率毛損益>0、已實現淨回撤、分段（2011-2016/2017-2020/2021-2023/2024-2026）/逐年以出場日歸屬、期末未平倉另報不計入已平倉（pendingSignal恆null）。分批續跑：budgetMs/maxDays控制單次量、state回傳JSON checkpoint（不寫資料庫）、reset=true從頭、done=true為跑至throughDay。",
+    request: z.object({
+      throughDay: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .default("2026-12-18"),
+      budgetMs: z.number().int().min(1000).max(540000).default(480000),
+      maxDays: z.number().int().min(1).max(5000).default(5000),
+      reset: z.boolean().default(false),
+      state: z.string().nullable().default(null),
+      compact: z.boolean().default(false),
+      omitState: z.boolean().default(false),
+    }),
+    response: bExitEntryVariantsResultSchema,
+    async handler(ctx, args): Promise<BExitEntryVariantsResult> {
+      const db = ctx.db<typeof schema>();
+      return runBExitEntryVariantsAnalysis(db, args);
     },
   }),
 
@@ -4485,7 +5210,7 @@ export const Actions = {
 
   getBTradePoints: defineAction({
     description:
-      "回傳B組定義（關鍵K=5K盤中tick向上穿透前60K下影線頂端min(open,close)且收盤在頂端之上且關鍵K收盤價>關鍵K開盤價，且前60K收盤價<前前60K最低價、距離（前前60K最低−前60K收盤）>前60K下影線長度（min（前60K開，收）−前60K低）才接受訊號，確認後掛待進場訊號、從下一根5K起tick由下向上穿過關鍵K收盤價才以該tick買入，進場前tick先<=關鍵K最低價取消訊號，停損=初始為進場觸發tick所在5K之前最近一個已確認底分型低點價（沿用介面5K分型定義含重疊合併、確認K在進場K之前；底分型低>進場價改用關鍵K最低價、=進場價照底分型低，尚無底分型退用關鍵K最低價；初始停損不高於進場價、進場tick本身不出場）、持倉tick浮盈達100（tick>=進場價+100）後拉高到進場價（不賠，僅當高於初始停損）、持倉tick<=停損出場，停利=階梯回吐：追蹤持倉tick最大獲利（最高tick-進場價），依目前最大獲利所在階梯，最大獲利>=600時當tick獲利<=最大獲利×90%（回吐10%）、>=400時<=最大獲利×70%（回吐30%）、>=200時<=最大獲利×50%（回吐50%）即以該tick出場，盤別強制平倉=夜盤05:00/日盤13:30仍持倉以該盤最後一筆tick價強制平倉（日盤為13:30前最後一筆），強制平倉後該盤不再進場也不掛待進場、換盤才恢復，13:30後日盤尾段不進場不掛訊號）與5分K可視bucket範圍[fromS,toS]重疊的逐tick交易點（進出場實際成交tick時間/價位/bucket、關鍵K收盤價keyClosePrice、停損價、下影線頂端、exitReason=stop停損/takeProfitGiveback停利回吐/daySessionEnd日盤13:30強制平倉/nightSessionEnd夜盤05:00強制平倉、毛損益點數、出場前最高獲利（浮盈）maxProfit（持倉tick最高價-進場價，未回填的既有交易為null、背景讀tick快取回填中），未出場exit欄位為null），供5分K圖畫▲進場/▼出場標記。只讀已算好的快取並立即回傳、不在請求內做逐tick計算：交易由全期真實逐tick串流（原始檔案列順序、近月最小到期）從第一個交易日在背景分段依序計算並逐日存入快取（回吐停利下未知持倉可跨越任意暖身段，無法以中段暖身校正，故不做暖身近似；舊定義快取已清除不混筆）。complete=false 表示串流尚未算到可視範圍（coverageDays/totalDays/coveredThroughDay 為進度），此時已觸發背景追算、稍後重讀即可，complete=true 為範圍內標記齊全。",
+      "回傳B組定義（2026-12-19改只用tick上穿日K MAXMA進場：空手時前tick<=日K MAXMA且當tick>日K MAXMA才以該tick買入，兩者皆與當tick交易日生效的MAXMA比，日K MAXMA=max(MA5,MA10,MA20)、MA以該交易日之前已完成日K收盤計（前一交易日收盤含入）、當日固定，暖身不足20個已完成交易日不進場；關鍵K/進場過濾/平均價/待進場/取代已全移除，站在MAXMA上方不進場、出場後需重新上穿；停損=初始為進場tick所在5K之前最近一個已確認底分型低點價（沿用介面5K分型定義含重疊合併、確認K在進場K之前；底分型低>進場價改用進場當根5K已形成低點（含進場tick）、=進場價照底分型低，尚無底分型退用進場當根5K已形成低點；初始停損不高於進場價、進場tick本身不出場）、持倉tick浮盈達100（tick>=進場價+100）後拉高到進場價（不賠，僅當高於初始停損）、持倉tick<=停損出場，停利=階梯回吐：追蹤持倉tick最大獲利（最高tick-進場價），依目前最大獲利所在階梯保留比例，最大獲利>=200保留25%、>=300保留30%、>=400保留35%、>=500保留40%、>=600保留45%，每+100保留比例+5%上限95%（>=1600達95%），當tick獲利<=最大獲利×保留比例即以該tick出場，換盤強制平倉已關掉：夜盤05:00/日盤13:30不強制平倉、持倉跨盤續抱至停損/停利，13:30後尾段照常進場）與5分K可視bucket範圍[fromS,toS]重疊的逐tick交易點（進出場實際成交tick時間/價位/bucket、level=進場當日日K MAXMA值（可能小數）、keyClosePrice為舊欄位恆0、停損價、exitReason=stop停損/takeProfitGiveback停利回吐（換盤強制平倉已關掉，舊daySessionEnd/nightSessionEnd不再產生）、毛損益點數、出場前最高獲利（浮盈）maxProfit（持倉tick最高價-進場價），未出場exit欄位為null），供5分K圖畫▲進場/▼出場標記。只讀已算好的快取並立即回傳、不在請求內做逐tick計算：交易由全期真實逐tick串流（原始檔案列順序、近月最小到期）從第一個交易日在背景分段依序計算並逐日存入快取（回吐停利下未知持倉可跨越任意暖身段，無法以中段暖身校正，故不做暖身近似；舊定義快取已清除不混筆）。complete=false 表示串流尚未算到可視範圍（coverageDays/totalDays/coveredThroughDay 為進度），此時已觸發背景追算、稍後重讀即可，complete=true 為範圍內標記齊全。",
     request: z.object({
       fromS: z.number().int(),
       toS: z.number().int(),
@@ -4521,7 +5246,7 @@ export const Actions = {
 
   getBTradeList: defineAction({
     description:
-      "B交易明細表分頁讀取（圖下方明細表用）：全期已算出的B組逐tick交易依進場順序（entryDay, entryTickIdx）編號1..N，每頁pageSize筆（預設100）；page=null回最後一頁（最新交易），給focusEntryDay+focusEntryTickIdx（點圖上進場/出場標記時傳該筆身分）則回該筆所在頁並附focusNo編號，讓表格跳到該筆高亮。每列含編號、進場實際成交tick時間/價、出場時間/價/原因（stop停損/takeProfitGiveback停利回吐/daySessionEnd日盤13:30強制平倉/nightSessionEnd夜盤05:00強制平倉，未出場為null持倉中）、出場前最高獲利（浮盈）maxProfit（持倉期間tick最高價-進場價，點數，逐tick真實值含進場tick故>=0，與階梯回吐停利追蹤的同一最大獲利，停利回吐筆恆>=200；持倉中為目前為止最高浮盈）、毛損益、淨損益（毛-4，成本每邊2點）與累積淨（已平倉逐筆累加，持倉列為此前累積）。maxProfit為null的是欄位新增前的既有交易，背景回填讀tick快取逐出場日重播（由前一交易日B checkpoint續跑、驗證重播交易與明細逐欄相符才只更新maxProfit、不改交易本身），maxProfitMissing為待回填筆數、maxProfitBackfilling為回填進行中、maxProfitBackfillError為最近回填錯誤（重播不符時該筆維持null並在此顯示）；讀取本身只讀b_trade_points快取並踢背景回填、不在請求內做逐tick計算。coverageDays/totalDays/coveredThroughDay顯示串流已算至哪一交易日，未算完時明細只到已算範圍。每列另附entryBucketS/exitBucketS（進出場5分K bucket key），供點明細列跳到圖上該筆交易位置（載入該段5分K、視窗框住進出場區間、白圈高亮標記，跨年份亦可）。",
+      "B交易明細表分頁讀取（圖下方明細表用）：全期已算出的B組逐tick交易（進場=只用tick上穿日K MAXMA：前tick<=日K MAXMA且當tick>日K MAXMA、MAXMA以該交易日之前已完成日K收盤計含前一交易日當日固定、暖身<20交易日不進場，關鍵K/過濾/平均價/待進場已全移除；出場=底分型停損（高於進場價或無底分型改進場當根5K已形成低）＋浮盈+100拉不賠＋階梯停利＋無換盤強制平倉）依進場順序（entryDay, entryTickIdx）編號1..N，每頁pageSize筆（預設100）；page=null回最後一頁（最新交易），給focusEntryDay+focusEntryTickIdx（點圖上進場/出場標記時傳該筆身分）則回該筆所在頁並附focusNo編號，讓表格跳到該筆高亮。每列含編號、進場實際成交tick時間/價、出場時間/價/原因（stop停損/takeProfitGiveback停利回吐，換盤強制平倉已關掉故無日/夜盤強制出場，未出場為null持倉中）、出場前最高獲利（浮盈）maxProfit（持倉期間tick最高價-進場價，點數，逐tick真實值含進場tick故>=0，與階梯回吐停利追蹤的同一最大獲利，停利回吐筆恆>=200；持倉中為目前為止最高浮盈）、毛損益、淨損益（毛-4，成本每邊2點）與累積淨（已平倉逐筆累加，持倉列為此前累積）。maxProfit為null的是欄位新增前的既有交易，背景回填讀tick快取逐出場日重播（由前一交易日B checkpoint續跑、驗證重播交易與明細逐欄相符才只更新maxProfit、不改交易本身），maxProfitMissing為待回填筆數、maxProfitBackfilling為回填進行中、maxProfitBackfillError為最近回填錯誤（重播不符時該筆維持null並在此顯示）；讀取本身只讀b_trade_points快取並踢背景回填、不在請求內做逐tick計算。coverageDays/totalDays/coveredThroughDay顯示串流已算至哪一交易日，未算完時明細只到已算範圍。pendingSignal為舊待進場欄位、現行定義無待進場恆null。每列另附entryBucketS/exitBucketS（進出場5分K bucket key），供點明細列跳到圖上該筆交易位置（載入該段5分K、視窗框住進出場區間、白圈高亮標記，跨年份亦可）。",
     request: z.object({
       page: z.number().int().min(0).nullable().default(null),
       pageSize: z.number().int().min(10).max(200).default(100),
@@ -4566,6 +5291,18 @@ export const Actions = {
       maxProfitMissing: z.number(),
       maxProfitBackfilling: z.boolean(),
       maxProfitBackfillError: z.string().nullable(),
+      // Legacy pending-signal field: the current B definition
+      // (daily-MAXMA cross entry) never arms a signal, so this
+      // is always null; kept for response shape compatibility.
+      pendingSignal: z
+        .object({
+          keyDay: z.string(),
+          keyClosePrice: z.number(),
+          avgEntryPrice: z.number().nullable(),
+          prev60ClosePrice: z.number(),
+          stopPrice: z.number(),
+        })
+        .nullable(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -4670,6 +5407,37 @@ export const Actions = {
         .where(eq(schema.catalog.status, "imported"));
       const maxProfitMissing = await countBMaxProfitMissing(db);
       if (maxProfitMissing > 0) kickBMaxProfitBackfill(db);
+      // Latest B checkpoint's pending signal (legacy field,
+      // always null under the daily-MAXMA-cross entry).
+      let pendingSignal: {
+        keyDay: string;
+        keyClosePrice: number;
+        avgEntryPrice: number | null;
+        prev60ClosePrice: number;
+        stopPrice: number;
+      } | null = null;
+      const [latestCov] = await db
+        .select({ stateJson: schema.bTradeCoverage.stateJson })
+        .from(schema.bTradeCoverage)
+        .orderBy(desc(schema.bTradeCoverage.day))
+        .limit(1);
+      if (latestCov) {
+        try {
+          const parsed = JSON.parse(latestCov.stateJson) as DashedCrossState;
+          if (parsed.version === 29 && parsed.pending) {
+            pendingSignal = {
+              keyDay: dayOfBucketS(parsed.pending.keyBucketS),
+              keyClosePrice: parsed.pending.keyClosePrice,
+              avgEntryPrice: parsed.pending.avgEntryPrice ?? null,
+              prev60ClosePrice: parsed.pending.prev60ClosePrice,
+              stopPrice: parsed.pending.stopPrice,
+            };
+          }
+        } catch {
+          // Unreadable checkpoint: report no pending signal rather
+          // than guess; the stream rewrites it as it advances.
+        }
+      }
       return {
         rows,
         total,
@@ -4685,6 +5453,7 @@ export const Actions = {
         maxProfitMissing,
         maxProfitBackfilling: bMaxProfitBackfillRunning,
         maxProfitBackfillError: bMaxProfitBackfillError,
+        pendingSignal,
       };
     },
   }),

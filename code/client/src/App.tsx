@@ -3,6 +3,7 @@ import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-quer
 import { api, type ApiResponse } from "./api";
 import {
 applyIndicatorToggle,
+buildBreakPrevLowVolSeries,
 buildLiveHourOhlSeries,
 buildPrevHourSeries,
 Chart,
@@ -90,6 +91,7 @@ const INDICATOR_OPTIONS: { key: keyof Toggles; label: string }[] = [
   { key: "prevWick60", label: "前一60K下影線區（僅5分K，半透明青色帶）" },
   { key: "liveOhl60", label: "當根60K開高低（僅5分K）" },
   { key: "bTrades", label: "B交易點（僅5分K）" },
+  { key: "breakPrevLowVol60", label: "破前60K低+爆量（僅5分K，量比>2）" },
   { key: "boll", label: "布林(20,2)" },
   { key: "vmc", label: "VuManChu Swing" },
   { key: "fractal", label: "分型（頂/底）" },
@@ -1371,6 +1373,8 @@ export function App() {
     prevWick60: true,
     liveOhl60: false,
     bTrades: true,
+    // 破前60K低+爆量 marker defaults off (display only, 5m only).
+    breakPrevLowVol60: false,
     boll: false,
     vmc: false,
     fractal: true,
@@ -1619,6 +1623,17 @@ export function App() {
     toggles.prevClose60 && prevHourSeries ? prevHourSeries.closes : undefined;
   const prevWick60Series =
     toggles.prevWick60 && prevHourSeries ? prevHourSeries.wicks : undefined;
+  // 破前60K低+爆量 (5m only, display only): derived locally from the
+  // revealed 5m bars like the 前60K series above — previous completed
+  // 60m low + volume ratio vs the previous 20 5m bars; revealed bars
+  // only, so backtest replay never marks from future data.
+  const breakPrevLowVolSeries = useMemo(
+    () =>
+      tf === "5m" && toggles.breakPrevLowVol60
+        ? buildBreakPrevLowVolSeries(revealedBars)
+        : undefined,
+    [tf, toggles.breakPrevLowVol60, revealedBars],
+  );
   // 當根60K開高低 (5m only): containing-60m live open/high/low
   // accumulated from the revealed 5m bars. revealedBars ends at the
   // live cursor / backtest forming bar, so the lines never use future
@@ -3575,6 +3590,23 @@ export function App() {
                   : "—"}
               </span>
             )}
+            {tf === "5m" && toggles.breakPrevLowVol60 && (
+              <span className="text-[#ff9800]">
+                {breakPrevLowVolSeries?.[readoutIdx] ? (
+                  <>
+                    {breakPrevLowVolSeries[readoutIdx]?.marked
+                      ? "▼破底爆量"
+                      : "破前60K低+爆量"}{" "}
+                    量比
+                    {breakPrevLowVolSeries[readoutIdx]?.volumeRatio.toFixed(2)}
+                    （本根量/前20根均量）·前60K低
+                    {breakPrevLowVolSeries[readoutIdx]?.prevLow.toLocaleString()}
+                  </>
+                ) : (
+                  "破前60K低+爆量 —（暖身不足，需前20根5K與前60K）"
+                )}
+              </span>
+            )}
             {tf === "5m" && toggles.liveOhl60 && liveOhl60Series && (
               <span className="text-[#d6deeb]">
                 60K即時{" "}
@@ -3605,12 +3637,10 @@ export function App() {
                 </span>
               ) : bTradesQuery.data && bVisibleStats ? (
                 <span className="text-[#ff4fd8]">
-                  B交易點（前60K收&lt;前前60K低且距離&gt;前60K下影線）可視{bVisibleStats.trades.toLocaleString()}筆（
+                  B交易點（只用tick上穿日K MAXMA進場：前tick≤MAXMA、當tick&gt;MAXMA）可視{bVisibleStats.trades.toLocaleString()}筆（
                   <span className="text-[#ff4fd8]">▲進場{bVisibleStats.entries}</span> ·{" "}
-                  <span className="text-[#ff8c1a]">▼停損（底分型低；高於進場價改關鍵K低，浮盈+100拉不賠）</span>/
-                  <span className="text-[#b388ff]">▼停利階梯回吐（200保留50%／400保留70%／600保留90%）</span>/
-                  <span className="text-[#42a5f5]">▼日盤13:30強制平倉</span>/
-                  <span className="text-[#ffee58]">▼夜盤05:00強制平倉</span>出場
+                  <span className="text-[#ff8c1a]">▼停損（底分型低；高於進場價改進場當根5K低，浮盈+100拉不賠）</span>/
+                  <span className="text-[#b388ff]">▼停利階梯回吐（200保留25%，每+100保留+5%至95%）</span>出場（跨盤續抱，無換盤強制平倉）
                   {bVisibleStats.exits}）
                   {bTradesQuery.isFetching && (
                     <span className="text-[#7d8aa0]">
@@ -3700,8 +3730,11 @@ export function App() {
                       <span key={`${t.entryDay}-${t.entryTickIdx}`} className="mr-3">
                         <span className="text-[#ff4fd8]">▲</span>
                         {fmtTickTime(t.entryTs)} 買{" "}
-                        {t.entryPrice.toLocaleString()}（關鍵收
-                        {t.keyClosePrice.toLocaleString()}／線{t.level.toLocaleString()}／停損
+                        {t.entryPrice.toLocaleString()}（日K MAXMA{" "}
+                        {t.level.toLocaleString(undefined, {
+                          maximumFractionDigits: 1,
+                        })}
+                        ／停損
                         {t.stopPrice.toLocaleString()}）
                         {t.exitTs !== null && t.exitDay !== null && t.exitPrice !== null ? (
                           <>
@@ -3830,6 +3863,7 @@ export function App() {
             toggles={toggles}
             prevClose60={prevClose60Series}
             prevWick60={prevWick60Series}
+            breakPrevLowVol={breakPrevLowVolSeries}
             liveOhl60={liveOhl60Series}
             dailyMaskSegments={visibleMaskSegments}
             markers={tradeMarkers}

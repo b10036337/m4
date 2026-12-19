@@ -2,26 +2,31 @@
 // (dashedcross.ts): A組 entry on tick crossing up through the
 // previous completed 60m close, stop at the entry 5m bar's formed
 // low, exit at the next tick after a 5m close below
-// MIN(MA5,MA10,MA20); B組 key bar (crossed up through the prev-60m
-// lower-wick top intraday, closed above it and above its open, and
-// 前60K收盤價 < 前前60K最低價且距離 > 前60K下影線） arms a pending
-// signal, entry on a later tick crossing up through the key close,
-// cancellation at/below the key low, stop initially the low of
-// the most recent confirmed bottom fractal （底分型， chart
-// fractal definition) before the entry bar (key bar low
-// fallback when none yet), raised to the entry price
-// (breakeven) once tick profit reaches +100 (when higher),
-// ladder giveback take-profit: maximum tick profit >= 600 keeps
-// 90%, >= 400 keeps 70%, >= 200 keeps 50% (current tick profit
-// shrunk to <= that fraction of the maximum exits); B組
-// session-end forced close at night 05:00 / day 13:30 (last tick
-// before 13:30), no B signal/entry in the 13:30-13:45 tail.
+// MIN(MA5,MA10,MA20); B組 entry ONLY on a tick crossing up
+// through the daily MAXMA (previous tick <= MAXMA and this tick
+// > MAXMA, both against that trading day's MAXMA =
+// max(MA5,MA10,MA20) over the last completed trading-day closes
+// before the day, previous trading day included, fixed within
+// the day, warm-up < 20 trading days blocks — key bar / entry
+// filter / average-price entry / pending signal all removed
+// 2026-12-19), stop initially the low of the most recent
+// confirmed bottom fractal （底分型， chart fractal definition)
+// confirmed strictly before the entry bar (entry bar's formed
+// low fallback when none yet or the fractal low is above the
+// entry price), raised to the entry price (breakeven) once tick
+// profit reaches +100 (when higher), ladder giveback
+// take-profit: maximum tick profit >= 200 keeps 25%, every
+// further +100 keeps 5 points more (>= 300: 30%, >= 400: 35%,
+// >= 500: 40%, >= 600: 45%, ...), capped at 95% from >= 1600
+// (current tick profit shrunk to <= that percentage of the
+// maximum exits); B組 no session-end forced close: positions
+// carry across night 05:00 / day 13:30 boundaries （跨盤續抱）.
 // Run: bun test server/src/dashedcross.test.ts
 import { describe, expect, test } from "bun:test";
 import {
   applyDashedCrossTick,
+  bGivebackRetainPct,
   createDashedCrossState,
-  flushDashedCrossSessionEnd,
   summarizeDashedCross,
   type DashedCrossState,
   type DashedCrossTick,
@@ -46,6 +51,32 @@ function tick(
   };
 }
 
+/**
+ * B組 state with the daily MAXMA seeded flat at `maxma`: 20
+ * completed trading-day closes all at `maxma`, so MAXMA =
+ * maxma for the first trading day fed (real daily closes push
+ * the seeds out only as new trading days arrive). Gate-specific
+ * tests override dailyCloses (or use a raw
+ * createDashedCrossState for the warm-up case).
+ */
+function bState(
+  maxma = 100,
+  stopVariant?: Parameters<typeof createDashedCrossState>[1],
+  trendFilter?: Parameters<typeof createDashedCrossState>[2],
+  maxMaGate?: Parameters<typeof createDashedCrossState>[3],
+  analysis?: Parameters<typeof createDashedCrossState>[4],
+): DashedCrossState {
+  const s = createDashedCrossState(
+    "prev60WickTop",
+    stopVariant,
+    trendFilter,
+    maxMaGate,
+    analysis,
+  );
+  s.dailyCloses = Array(20).fill(maxma);
+  return s;
+}
+
 function feed(s: DashedCrossState, ticks: DashedCrossTick[]) {
   return ticks.map((t) => applyDashedCrossTick(s, t));
 }
@@ -57,8 +88,8 @@ function warmup(s: DashedCrossState, price: number) {
 
 /**
  * One full 60m bucket before bar 0 (bars -12..-1) flat at
- * `price`, so B組 setups have a 前前60K low (= price) to compare
- * against.
+ * `price`, giving B組 setups an extra completed 60m bucket of
+ * history before the 前60K bucket.
  */
 function prevPrevBucket(s: DashedCrossState, price: number) {
   for (let i = -12; i < 0; i++) applyDashedCrossTick(s, tick(i, price));
@@ -248,934 +279,276 @@ describe("summary statistics", () => {
   });
 });
 
-describe("B組 key-bar pending entry (prev60WickTop, entry corrected 2026-12-17)", () => {
-  // 60m bucket -1 flat 120 （前前60K低 120), bucket 0: open 90,
-  // low 90, close 110 （前60K下影線 0, 距離 120-110=10 > 0, signal
-  // accepted) -> wick top = min(90, 110) = 90 for bars 12..23.
-  function wickSetup(s: DashedCrossState) {
-    prevPrevBucket(s, 120);
-    applyDashedCrossTick(s, tick(0, 90));
-    for (let i = 1; i < 11; i++) applyDashedCrossTick(s, tick(i, 100));
-    applyDashedCrossTick(s, tick(11, 110));
-  }
-  // Bar 12 key bar: dip 89, cross up through 90 at 91, close 95.
-  function keyBar12(s: DashedCrossState) {
-    expect(applyDashedCrossTick(s, tick(12, 89))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(12, 91))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(12, 95))).toBeNull();
-    expect(s.open).toBeNull();
-    expect(s.pending).toBeNull(); // not confirmed until the next tick
-  }
-
-  test("key bar arms pending; entry only on tick crossing up through key close", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    keyBar12(s);
-    // Bar 13 first tick 94 (<= key close 95): signal armed, no entry
-    // at the key close itself.
-    expect(applyDashedCrossTick(s, tick(13, 94))).toBeNull();
-    expect(s.open).toBeNull();
-    expect(s.pending?.keyClosePrice).toBe(95);
-    expect(s.pending?.stopPrice).toBe(89);
-    expect(s.pending?.level).toBe(90);
-    expect(s.pending?.keyBucketS).toBe(12 * 5);
-    expect(s.signalsArmed).toBe(1);
-    // Touching the key close is not a cross; crossing it enters at
-    // that tick's price, in that tick's bar.
-    expect(applyDashedCrossTick(s, tick(13, 95))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(13, 97))).toBe("entry");
-    expect(s.open?.entryPrice).toBe(97); // cross tick, not key close 95
-    expect(s.open?.keyClosePrice).toBe(95);
-    // No bottom fractal has confirmed yet in this setup, so the
-    // initial stop falls back to the key bar low 89.
-    expect(s.open?.stopPrice).toBe(89);
-    expect(s.open?.initialStopPrice).toBe(89);
-    expect(s.open?.levelAtEntry).toBe(90);
-    expect(s.open?.entryBucketS).toBe(13 * 5);
-    expect(s.pending).toBeNull();
-    // Above the fallback stop: still holding.
-    expect(applyDashedCrossTick(s, tick(13, 90))).toBeNull();
-    expect(s.open?.entryPrice).toBe(97);
-    // Stop exit at tick <= fallback stop 89.
-    expect(applyDashedCrossTick(s, tick(13, 89))).toBe("exit");
-    const sum = summarizeDashedCross(s);
-    expect(sum.byReason.stop.closed).toBe(1);
-    expect(sum.grossPnl).toBe(-8);
-    expect(sum.avgInitialStopDistance).toBe(8); // 97 - 89
-    expect(sum.initialStopAtOrAboveEntry).toBe(0);
-    expect(sum.signalsArmed).toBe(1);
-    expect(sum.signalsCancelled).toBe(0);
-    expect(s.lastExit?.entryPrice).toBe(97);
-    expect(s.lastExit?.keyClosePrice).toBe(95);
-    expect(s.lastExit?.reason).toBe("stop");
-  });
-
-  test("revealing tick above key close enters at that tick (prev = key close)", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    keyBar12(s);
-    // Bar 13 first tick 96: prev tick is the key close 95, so
-    // 95 <= 95 < 96 crosses up through the key close.
-    expect(applyDashedCrossTick(s, tick(13, 96))).toBe("entry");
-    expect(s.open?.entryPrice).toBe(96);
-    expect(s.open?.entryBucketS).toBe(13 * 5);
-    expect(s.open?.stopPrice).toBe(89); // fallback: key bar low
-  });
-
-  test("no confirmed bottom fractal yet: initial stop falls back to the key bar low", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    keyBar12(s); // key close 95, key low 89
-    // Bar 13 (low 93) and bar 14: pending survives above 89 and
-    // never crosses the key close 95.
-    expect(applyDashedCrossTick(s, tick(13, 94))).toBeNull(); // armed
-    expect(applyDashedCrossTick(s, tick(13, 93))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(14, 94))).toBeNull();
-    // Entry in bar 14: no bottom fractal has confirmed before
-    // bar 14 (the bar-12 candidate needs H > 110), so the stop
-    // is the key bar low 89 — not bar 13's low 93.
-    expect(applyDashedCrossTick(s, tick(14, 96))).toBe("entry");
-    expect(s.open?.stopPrice).toBe(89);
-    expect(s.open?.initialStopPrice).toBe(89);
-    expect(s.initialStopFallbackEntries).toBe(1);
-    expect(summarizeDashedCross(s).initialStopFallbackEntries).toBe(1);
-
-    // Empty 5m buckets between the key bar and the entry bar
-    // change nothing: still the fallback key bar low.
-    const s2 = createDashedCrossState("prev60WickTop");
-    wickSetup(s2);
-    keyBar12(s2);
-    expect(applyDashedCrossTick(s2, tick(15, 94))).toBeNull(); // armed
-    expect(applyDashedCrossTick(s2, tick(15, 96))).toBe("entry");
-    expect(s2.open?.stopPrice).toBe(89); // fallback key low, bars 13-14 empty
-    expect(s2.initialStopFallbackEntries).toBe(1);
-  });
-
-  test("tick at/below key low before entry cancels; later cross does not enter", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    keyBar12(s);
-    expect(applyDashedCrossTick(s, tick(13, 94))).toBeNull(); // armed
-    expect(applyDashedCrossTick(s, tick(13, 89))).toBeNull(); // cancel
-    expect(s.pending).toBeNull();
-    expect(s.signalsCancelled).toBe(1);
-    expect(applyDashedCrossTick(s, tick(13, 96))).toBeNull(); // no entry
-    expect(s.open).toBeNull();
-    expect(s.entries).toBe(0);
-  });
-
-  test("revealing tick at/below key low cancels immediately, no entry", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    keyBar12(s);
-    expect(applyDashedCrossTick(s, tick(13, 89))).toBeNull();
-    expect(s.open).toBeNull();
-    expect(s.pending).toBeNull();
-    expect(s.signalsArmed).toBe(1);
-    expect(s.signalsCancelled).toBe(1);
-    expect(s.entries).toBe(0);
-  });
-
-  test("cross up but close at/below level: no signal", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    applyDashedCrossTick(s, tick(12, 89));
-    applyDashedCrossTick(s, tick(12, 91)); // cross up
-    applyDashedCrossTick(s, tick(12, 90)); // close == level, not above
-    expect(applyDashedCrossTick(s, tick(13, 88))).toBeNull();
-    expect(s.pending).toBeNull();
-    expect(s.signalsArmed).toBe(0);
-    expect(s.entries).toBe(0);
-  });
-
-  test("key bar close <= open: no signal even with cross and close above level", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    // Bar 12: open 94, dip 89, cross up through 90 at 91, close 93
-    // (above level 90 but below open 94) -> not a key bar.
-    applyDashedCrossTick(s, tick(12, 94));
-    applyDashedCrossTick(s, tick(12, 89));
-    applyDashedCrossTick(s, tick(12, 91));
-    applyDashedCrossTick(s, tick(12, 93));
-    expect(applyDashedCrossTick(s, tick(13, 94))).toBeNull();
-    expect(s.pending).toBeNull();
-    expect(s.signalsArmed).toBe(0);
-    expect(s.entries).toBe(0);
-  });
-
-  test("key bar close == open: no signal; close > open arms", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    // Bar 12: open 93, dip 89, cross 91, close 93 == open -> no.
-    applyDashedCrossTick(s, tick(12, 93));
-    applyDashedCrossTick(s, tick(12, 89));
-    applyDashedCrossTick(s, tick(12, 91));
-    applyDashedCrossTick(s, tick(12, 93));
-    expect(applyDashedCrossTick(s, tick(13, 89))).toBeNull();
-    expect(s.pending).toBeNull();
-    expect(s.signalsArmed).toBe(0);
-    // Bar 13: open 89, cross 91, close 92 > open -> key bar.
-    applyDashedCrossTick(s, tick(13, 91));
-    applyDashedCrossTick(s, tick(13, 92));
-    expect(applyDashedCrossTick(s, tick(14, 91))).toBeNull();
-    expect(s.pending?.keyClosePrice).toBe(92);
-    expect(s.signalsArmed).toBe(1);
-    expect(applyDashedCrossTick(s, tick(14, 93))).toBe("entry");
-  });
-
-  test("close above level without an intraday cross: no signal", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    // Price already above 90 (prev tick 110) all bar, closes 96.
-    applyDashedCrossTick(s, tick(12, 95));
-    applyDashedCrossTick(s, tick(12, 96));
-    expect(applyDashedCrossTick(s, tick(13, 97))).toBeNull();
-    expect(s.pending).toBeNull();
-    expect(s.open).toBeNull();
-  });
-
-  test("down 60m bar: wick top equals its close", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    prevPrevBucket(s, 120); // 前前60K低 120, 前60K收 90, 下影線 0, 距離 30
-    applyDashedCrossTick(s, tick(0, 110));
-    for (let i = 1; i < 11; i++) applyDashedCrossTick(s, tick(i, 100));
-    applyDashedCrossTick(s, tick(11, 90)); // level = min(110, 90) = 90
-    applyDashedCrossTick(s, tick(12, 89));
-    applyDashedCrossTick(s, tick(12, 91));
-    applyDashedCrossTick(s, tick(12, 95)); // key close 95
-    expect(applyDashedCrossTick(s, tick(13, 94))).toBeNull(); // armed
-    expect(s.pending?.level).toBe(90);
-    expect(applyDashedCrossTick(s, tick(13, 96))).toBe("entry");
-    expect(s.open?.levelAtEntry).toBe(90);
-    expect(s.open?.entryPrice).toBe(96);
-  });
-
-  test("new key bar while pending is not accepted; original signal stands", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    keyBar12(s); // key close 95, low 89
-    expect(applyDashedCrossTick(s, tick(13, 90))).toBeNull(); // armed, survives
-    // Bar 13 is itself a key bar (90 -> 91 cross, close 93).
-    expect(applyDashedCrossTick(s, tick(13, 91))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(13, 93))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(14, 94))).toBeNull();
-    // Still the original signal: crossing 93 does not enter.
-    expect(s.pending?.keyClosePrice).toBe(95);
-    expect(s.signalsArmed).toBe(1);
-    expect(applyDashedCrossTick(s, tick(14, 96))).toBe("entry");
-    expect(s.open?.stopPrice).toBe(89); // fallback key low (no bottom fractal yet)
-  });
-
-  test("recross after a cancellation in the same bar arms a new signal", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    keyBar12(s); // key close 95, low 89
-    expect(applyDashedCrossTick(s, tick(13, 90))).toBeNull(); // armed
-    expect(applyDashedCrossTick(s, tick(13, 91))).toBeNull(); // level cross
-    expect(applyDashedCrossTick(s, tick(13, 89))).toBeNull(); // cancel
-    expect(s.pending).toBeNull();
-    // Rising back to close 92 crosses the level again after the
-    // cancellation, so bar 13 is a new key bar (close 92, low 89).
-    applyDashedCrossTick(s, tick(13, 92));
-    expect(applyDashedCrossTick(s, tick(14, 92))).toBeNull(); // armed
-    expect(s.pending?.keyClosePrice).toBe(92);
-    expect(s.signalsArmed).toBe(2);
-    expect(s.signalsCancelled).toBe(1);
-    expect(applyDashedCrossTick(s, tick(14, 93))).toBe("entry");
-    expect(s.open?.entryPrice).toBe(93);
-    expect(s.open?.stopPrice).toBe(89); // fallback: new key bar low
-  });
-
-  test("pending signal survives JSON round-trip (checkpoint resume)", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    keyBar12(s);
-    applyDashedCrossTick(s, tick(13, 94)); // armed
-    const revived = JSON.parse(JSON.stringify(s)) as DashedCrossState;
-    expect(revived.pending?.keyClosePrice).toBe(95);
-    expect(applyDashedCrossTick(revived, tick(13, 96))).toBe("entry");
-    expect(revived.open?.entryPrice).toBe(96);
-  });
-
-  // 前60K收 < 前前60K低且距離 > 前60K下影線 filter (2026-12-18):
-  // bucket 0 is the 前60K for a key bar in bars 12..23 (open 90,
-  // low 90, close 110, wick top 90, lower wick 0); bucket -1 is
-  // flat at prevPrevLow, so the distance is prevPrevLow - 110.
-  function prevCloseSetup(s: DashedCrossState, prevPrevLow: number) {
-    prevPrevBucket(s, prevPrevLow);
-    applyDashedCrossTick(s, tick(0, 90));
-    for (let i = 1; i < 11; i++) applyDashedCrossTick(s, tick(i, 100));
-    applyDashedCrossTick(s, tick(11, 110)); // 前60K收 = 110
-    keyBar12(s);
-  }
-
-  test("前60K收 >= 前前60K低 (above or equal): key bar signal rejected", () => {
-    for (const prevPrevLow of [100, 110]) {
-      const s = createDashedCrossState("prev60WickTop");
-      prevCloseSetup(s, prevPrevLow); // distance -10 / 0, wick 0
-      expect(applyDashedCrossTick(s, tick(13, 94))).toBeNull();
-      expect(s.pending).toBeNull();
-      expect(s.signalsArmed).toBe(0);
-      expect(s.keyBarsRejectedPrev60Filter).toBe(1);
-      // Crossing the would-be key close does not enter.
-      expect(applyDashedCrossTick(s, tick(13, 96))).toBeNull();
-      expect(s.open).toBeNull();
-      expect(s.entries).toBe(0);
-    }
-  });
-
-  test("no 前前60K yet (key bar in the second 60m bucket): rejected", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    applyDashedCrossTick(s, tick(0, 90));
-    for (let i = 1; i < 11; i++) applyDashedCrossTick(s, tick(i, 100));
-    applyDashedCrossTick(s, tick(11, 110));
-    keyBar12(s);
-    expect(applyDashedCrossTick(s, tick(13, 94))).toBeNull();
-    expect(s.pending).toBeNull();
-    expect(s.signalsArmed).toBe(0);
-    expect(s.keyBarsRejectedPrev60Filter).toBe(1);
-  });
-
-  test("rejected key bar does not block a later key bar passing the filter", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    prevCloseSetup(s, 100); // 前60K收 110 >= 前前60K低 100: rejected
-    expect(applyDashedCrossTick(s, tick(13, 94))).toBeNull();
-    expect(s.keyBarsRejectedPrev60Filter).toBe(1);
-    // Finish bucket 1 (bars 13..23) at open 89, low 80, close 84:
-    // for bars 24..35 the 前60K下影線 is min(89, 84) - 80 = 4 and
-    // the distance to the 前前60K低 90 is 6 > 4; wick top 84.
-    for (let i = 14; i < 23; i++) applyDashedCrossTick(s, tick(i, 80));
-    applyDashedCrossTick(s, tick(23, 84));
-    // Bar 24 key bar: dip 83, cross up through 84, close 88.
-    applyDashedCrossTick(s, tick(24, 83));
-    applyDashedCrossTick(s, tick(24, 85));
-    applyDashedCrossTick(s, tick(24, 88));
-    expect(applyDashedCrossTick(s, tick(25, 87))).toBeNull(); // armed
-    expect(s.pending?.keyClosePrice).toBe(88);
-    expect(s.pending?.level).toBe(84);
-    expect(s.signalsArmed).toBe(1);
-    expect(applyDashedCrossTick(s, tick(25, 89))).toBe("entry");
-  });
-
-  // Distance vs lower-wick boundary: 前前60K flat 120 (low 120);
-  // 前60K open 100, low 90, close C -> wick top 100, lower wick
-  // min(100, C) - 90 = 10 for C >= 100, distance 120 - C.
-  function wickFilterSetup(s: DashedCrossState, prevClose: number) {
-    prevPrevBucket(s, 120);
-    applyDashedCrossTick(s, tick(0, 100));
-    applyDashedCrossTick(s, tick(1, 90));
-    for (let i = 2; i < 11; i++) applyDashedCrossTick(s, tick(i, 100));
-    applyDashedCrossTick(s, tick(11, prevClose));
-    // Bar 12 key bar: dip 99, cross up through 100, close 105.
-    applyDashedCrossTick(s, tick(12, 99));
-    applyDashedCrossTick(s, tick(12, 101));
-    applyDashedCrossTick(s, tick(12, 105));
-  }
-
-  test("distance == 前60K下影線 or distance < wick: rejected; distance > wick: accepted", () => {
-    // Close 110: distance 10 == wick 10 -> rejected (strict >).
-    // Close 115: close < 前前低 120 but distance 5 < wick 10.
-    // Close 120: close == 前前低, distance 0.
-    for (const prevClose of [110, 115, 120]) {
-      const s = createDashedCrossState("prev60WickTop");
-      wickFilterSetup(s, prevClose);
-      expect(applyDashedCrossTick(s, tick(13, 104))).toBeNull();
-      expect(s.pending).toBeNull();
-      expect(s.signalsArmed).toBe(0);
-      expect(s.keyBarsRejectedPrev60Filter).toBe(1);
-      expect(applyDashedCrossTick(s, tick(13, 106))).toBeNull();
-      expect(s.entries).toBe(0);
-    }
-    // Close 109: distance 11 > wick 10 -> accepted.
-    const s = createDashedCrossState("prev60WickTop");
-    wickFilterSetup(s, 109);
-    expect(applyDashedCrossTick(s, tick(13, 104))).toBeNull(); // armed
-    expect(s.pending?.keyClosePrice).toBe(105);
-    expect(s.pending?.level).toBe(100);
-    expect(s.keyBarsRejectedPrev60Filter).toBe(0);
-    expect(applyDashedCrossTick(s, tick(13, 106))).toBe("entry");
-  });
-
-  test("down 前60K: wick = close - low (min(open, close) = close)", () => {
-    // 前60K open 110, low 90, close 95: wick top 95, lower wick 5.
-    // 前前60K低 100 -> distance 5 == wick: rejected.
-    // 前前60K低 101 -> distance 6 > wick: accepted.
-    for (const [prevPrevLow, accepted] of [
-      [100, false],
-      [101, true],
-    ] as const) {
-      const s = createDashedCrossState("prev60WickTop");
-      prevPrevBucket(s, prevPrevLow);
-      applyDashedCrossTick(s, tick(0, 110));
-      applyDashedCrossTick(s, tick(1, 90));
-      for (let i = 2; i < 11; i++) applyDashedCrossTick(s, tick(i, 100));
-      applyDashedCrossTick(s, tick(11, 95));
-      // Bar 12 key bar: dip 94, cross up through 95, close 99.
-      applyDashedCrossTick(s, tick(12, 94));
-      applyDashedCrossTick(s, tick(12, 96));
-      applyDashedCrossTick(s, tick(12, 99));
-      expect(applyDashedCrossTick(s, tick(13, 98))).toBeNull();
-      expect(s.signalsArmed).toBe(accepted ? 1 : 0);
-      expect(s.keyBarsRejectedPrev60Filter).toBe(accepted ? 0 : 1);
-      if (accepted) {
-        expect(s.pending?.keyClosePrice).toBe(99);
-        expect(applyDashedCrossTick(s, tick(13, 100))).toBe("entry");
-      }
-    }
-  });
-
-  test("key bar in last 5m of its 60K: judged vs bars before ITS bucket", () => {
-    // Bucket -1 flat 120, bucket 0 open/low 90 close 110: for a
-    // key bar in bucket 1 (bars 12..23) distance 10 > wick 0
-    // passes, even though bucket 1 itself closes at 130 — the
-    // revealing tick is in bucket 2 and must not shift the pair.
-    const s = createDashedCrossState("prev60WickTop");
-    wickSetup(s);
-    for (let i = 12; i < 23; i++) applyDashedCrossTick(s, tick(i, 100));
-    applyDashedCrossTick(s, tick(23, 89)); // key bar open/dip
-    applyDashedCrossTick(s, tick(23, 91)); // cross up through 90
-    applyDashedCrossTick(s, tick(23, 130)); // key close 130
-    expect(applyDashedCrossTick(s, tick(24, 129))).toBeNull(); // armed
-    expect(s.pending?.keyClosePrice).toBe(130);
-    expect(s.signalsArmed).toBe(1);
-    expect(s.keyBarsRejectedPrev60Filter).toBe(0);
-
-    // Mirror: bucket -1 flat 100, bucket 0 close 110 (distance
-    // -10): key bar in bucket 1's last 5m is rejected even
-    // though bucket 1 closes at 95.
-    const s2 = createDashedCrossState("prev60WickTop");
-    prevPrevBucket(s2, 100);
-    applyDashedCrossTick(s2, tick(0, 90));
-    for (let i = 1; i < 11; i++) applyDashedCrossTick(s2, tick(i, 100));
-    applyDashedCrossTick(s2, tick(11, 110));
-    for (let i = 12; i < 23; i++) applyDashedCrossTick(s2, tick(i, 100));
-    applyDashedCrossTick(s2, tick(23, 89));
-    applyDashedCrossTick(s2, tick(23, 91));
-    applyDashedCrossTick(s2, tick(23, 95)); // key close 95
-    expect(applyDashedCrossTick(s2, tick(24, 94))).toBeNull();
-    expect(s2.pending).toBeNull();
-    expect(s2.signalsArmed).toBe(0);
-    expect(s2.keyBarsRejectedPrev60Filter).toBe(1);
-  });
-});
-
-describe("B組 ladder giveback take-profit (200 keep 50% / 400 keep 70% / 600 keep 90%)", () => {
-  // 20 warm-up closes at 100 (bars 0..19); level for bars 12..23 is
-  // min(100, 100) = 100. Bar 20 key bar: 99 -> 105 cross -> close
-  // 110, low 99. Entry on a tick crossing up through the key close
-  // 110 at 111; no bottom fractal confirmed yet, so the
-  // initial stop falls back to the key bar low = 99.
-  function tpSetup(s: DashedCrossState) {
-    prevPrevBucket(s, 110); // 前前60K低 110, 前60K flat 100, 下影線 0, 距離 10
-    warmup(s, 100);
-    applyDashedCrossTick(s, tick(20, 99));
-    applyDashedCrossTick(s, tick(20, 105));
-    applyDashedCrossTick(s, tick(20, 110));
-    expect(applyDashedCrossTick(s, tick(21, 105))).toBeNull(); // signal armed
-    expect(s.pending?.keyClosePrice).toBe(110);
-    expect(applyDashedCrossTick(s, tick(21, 111))).toBe("entry");
-    expect(s.open?.entryPrice).toBe(111);
-    expect(s.open?.stopPrice).toBe(99); // fallback key bar low
-    expect(s.open?.maxProfit).toBe(0);
-  }
-
-  test("max profit below +100: deep pullback above stop does not exit", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    tpSetup(s);
-    // +99 max profit: giveback not armed (< 200) and the breakeven
-    // raise not triggered (< 100), stop still the fallback low.
-    expect(applyDashedCrossTick(s, tick(21, 210))).toBeNull();
-    expect(s.open?.maxProfit).toBe(99);
-    expect(s.open?.stopPrice).toBe(99);
-    // Profit shrinks to -10 but max < 200: no giveback exit.
-    expect(applyDashedCrossTick(s, tick(21, 101))).toBeNull();
-    expect(s.open?.entryPrice).toBe(111);
-    expect(summarizeDashedCross(s).closed).toBe(0);
-  });
-
-  test("max profit exactly +200: profit at 50% exits, above 50% holds", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    tpSetup(s);
-    expect(applyDashedCrossTick(s, tick(21, 311))).toBeNull(); // max +200
-    expect(s.open?.maxProfit).toBe(200);
-    // Profit 101 > 100 (50% of 200): hold.
-    expect(applyDashedCrossTick(s, tick(21, 212))).toBeNull();
-    // Profit 100 == 50% of 200: exit at this tick.
-    expect(applyDashedCrossTick(s, tick(21, 211))).toBe("exit");
-    const sum = summarizeDashedCross(s);
-    expect(sum.byReason.takeProfitGiveback.closed).toBe(1);
-    expect(sum.byReason.stop.closed).toBe(0);
-    expect(sum.grossPnl).toBe(211 - 111);
-    expect(s.lastExit?.reason).toBe("takeProfitGiveback");
-    // 出場前最高獲利（浮盈） recorded on the closed trade.
-    expect(s.lastExit?.maxProfit).toBe(200);
-  });
-
-  test("max profit +199 not armed; +300 tier keeps 50%, not 70%", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    tpSetup(s);
-    expect(applyDashedCrossTick(s, tick(21, 310))).toBeNull(); // max +199
-    // Profit 99 (below 50% of 199) but max < 200 and above the
-    // breakeven stop (entry 111): hold.
-    expect(applyDashedCrossTick(s, tick(21, 210))).toBeNull();
-    expect(s.open?.entryPrice).toBe(111);
-
-    const s2 = createDashedCrossState("prev60WickTop");
-    tpSetup(s2);
-    applyDashedCrossTick(s2, tick(21, 411)); // max +300, keep 50% = 150
-    // Profit 210 (70% of 300, the old rule) still holds now.
-    expect(applyDashedCrossTick(s2, tick(21, 321))).toBeNull();
-    expect(applyDashedCrossTick(s2, tick(21, 262))).toBeNull(); // 151 > 150
-    expect(applyDashedCrossTick(s2, tick(21, 261))).toBe("exit"); // 150 == 50%
-    expect(s2.lastExit?.reason).toBe("takeProfitGiveback");
-    expect(s2.lastExit?.gross).toBe(150);
-    expect(s2.lastExit?.maxProfit).toBe(300);
-  });
-
-  test("max profit exactly +600 keeps 90%; tier steps up as max grows", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    tpSetup(s);
-    applyDashedCrossTick(s, tick(21, 510)); // max +399, keep 50% = 199.5
-    // Profit 200 > 199.5: hold in the 200 tier.
-    expect(applyDashedCrossTick(s, tick(21, 311))).toBeNull();
-    applyDashedCrossTick(s, tick(21, 711)); // max +600, keep 90% = 540
-    expect(s.open?.maxProfit).toBe(600);
-    // Profit 541 > 540: hold. 540 == 90%: exit.
-    expect(applyDashedCrossTick(s, tick(21, 652))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(21, 651))).toBe("exit");
-    expect(s.lastExit?.reason).toBe("takeProfitGiveback");
-    expect(s.lastExit?.gross).toBe(540);
-    expect(s.lastExit?.maxProfit).toBe(600);
-  });
-
-  test("maximum profit keeps updating; tier fraction of the new maximum exits", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    tpSetup(s);
-    applyDashedCrossTick(s, tick(21, 411)); // max +300, keep 50% = 150
-    applyDashedCrossTick(s, tick(21, 350)); // profit 239 > 150, hold
-    expect(s.open?.entryPrice).toBe(111);
-    applyDashedCrossTick(s, tick(21, 511)); // max +400
-    expect(s.open?.maxProfit).toBe(400);
-    // Profit 281 > 280 (70% of 400): hold. 280 == 70%: exit.
-    expect(applyDashedCrossTick(s, tick(21, 392))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(21, 391))).toBe("exit");
-    expect(s.lastExit?.reason).toBe("takeProfitGiveback");
-    expect(s.lastExit?.gross).toBe(280);
-    expect(s.lastExit?.maxProfit).toBe(400);
-  });
-
-  test("stop exits while max profit < 200; gap through both names giveback", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    tpSetup(s);
-    // Above the fallback stop 99: still holding.
-    expect(applyDashedCrossTick(s, tick(21, 100))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(21, 99))).toBe("exit"); // tick <= stop
-    expect(s.lastExit?.reason).toBe("stop");
-    expect(s.lastExit?.gross).toBe(-12);
-    // Never above entry: highest floating profit is the entry
-    // tick's 0, not a negative number.
-    expect(s.lastExit?.maxProfit).toBe(0);
-
-    const s2 = createDashedCrossState("prev60WickTop");
-    tpSetup(s2);
-    applyDashedCrossTick(s2, tick(21, 411)); // max +300, giveback level 261
-    // Falls straight through the giveback level 261 and the stop
-    // 99; the higher giveback level names the exit.
-    expect(applyDashedCrossTick(s2, tick(21, 99))).toBe("exit");
-    expect(s2.lastExit?.reason).toBe("takeProfitGiveback");
-  });
-
-  test("max profit survives JSON round-trip (checkpoint resume)", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    tpSetup(s);
-    applyDashedCrossTick(s, tick(21, 411)); // max +300, keep 50% = 150
-    const revived = JSON.parse(JSON.stringify(s)) as DashedCrossState;
-    expect(revived.open?.maxProfit).toBe(300);
-    expect(applyDashedCrossTick(revived, tick(21, 261))).toBe("exit");
-    expect(revived.lastExit?.reason).toBe("takeProfitGiveback");
-  });
-
-  test("after giveback exit, a new key bar in the same 5m bar arms and enters", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    tpSetup(s);
-    applyDashedCrossTick(s, tick(21, 411)); // max +300, keep 50% = 150
-    expect(applyDashedCrossTick(s, tick(21, 261))).toBe("exit"); // giveback
-    // Same bar 21: dip to 99, cross up through level 100 after the
-    // exit, close 108 (bar open 105, close > open) -> key bar,
-    // signal armed at bar 22's first tick 107, entry on crossing
-    // the key close 108 at 109. Stop = fallback key low = 99.
-    applyDashedCrossTick(s, tick(21, 99));
-    applyDashedCrossTick(s, tick(21, 105));
-    applyDashedCrossTick(s, tick(21, 108));
-    expect(applyDashedCrossTick(s, tick(22, 107))).toBeNull(); // signal armed
-    expect(s.pending?.keyClosePrice).toBe(108);
-    expect(applyDashedCrossTick(s, tick(22, 109))).toBe("entry");
-    expect(s.open?.entryPrice).toBe(109);
-    expect(s.open?.stopPrice).toBe(99); // fallback key bar low
-    expect(s.open?.maxProfit).toBe(0);
-  });
-
-  test("pending signal inside its band survives and still enters", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    prevPrevBucket(s, 110); // 前前60K低 110, 前60K flat 100, 下影線 0, 距離 10
-    warmup(s, 100);
-    // Bar 20 key bar: 99 -> 105 cross -> close 110, low 99.
-    applyDashedCrossTick(s, tick(20, 99));
-    applyDashedCrossTick(s, tick(20, 105));
-    applyDashedCrossTick(s, tick(20, 110));
-    expect(applyDashedCrossTick(s, tick(21, 105))).toBeNull(); // armed
-    expect(applyDashedCrossTick(s, tick(21, 101))).toBeNull(); // in band
-    expect(s.pending?.keyClosePrice).toBe(110);
-    // B組 never certifies idle mid-history under the giveback rule.
-    expect(s.lastCertifiedFlatTickNo).toBeNull();
-    expect(applyDashedCrossTick(s, tick(21, 111))).toBe("entry");
-  });
-});
-
-describe("B組 stop raise （底分型低/關鍵K低退用，浮盈+100拉不賠）", () => {
-  // Warm-up flat 100 (bars 0..19), key bar 20 (99 -> 105 cross ->
-  // close 110), entry bar 21 at 111 (initial stop = fallback
-  // key bar low 99; no bottom fractal confirmed in this setup).
-  function entrySetup(s: DashedCrossState) {
-    prevPrevBucket(s, 110); // 前前60K低 110, 前60K flat 100, 下影線 0, 距離 10
-    warmup(s, 100);
-    applyDashedCrossTick(s, tick(20, 99));
-    applyDashedCrossTick(s, tick(20, 105));
-    applyDashedCrossTick(s, tick(20, 110));
-    expect(applyDashedCrossTick(s, tick(21, 105))).toBeNull(); // armed
-    expect(applyDashedCrossTick(s, tick(21, 111))).toBe("entry");
-    expect(s.open?.stopPrice).toBe(99); // fallback key bar low
-  }
-
-  test("profit +99 does not raise; exactly +100 raises stop to entry price", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    entrySetup(s);
-    expect(applyDashedCrossTick(s, tick(21, 210))).toBeNull(); // +99
-    expect(s.open?.stopPrice).toBe(99);
-    expect(s.stopRaises).toBe(0);
-    expect(applyDashedCrossTick(s, tick(21, 211))).toBeNull(); // +100
-    expect(s.open?.stopPrice).toBe(111); // entry price (breakeven)
-    expect(s.stopRaises).toBe(1);
-    // Further highs (even past +300) do not re-raise or move it.
-    expect(applyDashedCrossTick(s, tick(21, 511))).toBeNull(); // +400
-    expect(s.open?.stopPrice).toBe(111);
-    expect(s.stopRaises).toBe(1);
-  });
-
-  test("before the raise, only the initial stop stops", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    entrySetup(s);
-    // Profit +99, then fall through the entry price: no exit,
-    // stop still 99 and giveback not armed (max < 200).
-    applyDashedCrossTick(s, tick(21, 210));
-    expect(applyDashedCrossTick(s, tick(21, 111))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(21, 99))).toBe("exit");
-    expect(s.lastExit?.reason).toBe("stop");
-    expect(s.lastExit?.gross).toBe(-12);
-    expect(s.raisedStopExits).toBe(0);
-  });
-
-  test("breakeven exit: max profit in [+100, +200), fall to entry exits at entry", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    entrySetup(s);
-    applyDashedCrossTick(s, tick(21, 211)); // +100: stop -> 111
-    expect(s.open?.stopPrice).toBe(111);
-    // Above entry: hold. At entry (tick <= stop): breakeven exit.
-    expect(applyDashedCrossTick(s, tick(21, 112))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(21, 111))).toBe("exit");
-    expect(s.lastExit?.reason).toBe("stop");
-    expect(s.lastExit?.gross).toBe(0);
-    expect(s.lastExit?.stopPrice).toBe(111);
-    expect(s.lastExit?.maxProfit).toBe(100);
-    expect(s.raisedStopExits).toBe(1);
-    expect(s.raisedStopGross).toBe(0);
-  });
-
-  test("gap straight through the breakeven stop fills below entry", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    entrySetup(s);
-    applyDashedCrossTick(s, tick(21, 250)); // +139: stop -> 111
-    expect(applyDashedCrossTick(s, tick(21, 105))).toBe("exit");
-    expect(s.lastExit?.reason).toBe("stop");
-    expect(s.lastExit?.gross).toBe(-6);
-    expect(s.raisedStopExits).toBe(1);
-    expect(s.raisedStopGross).toBe(-6);
-  });
-
-  test("after max profit +200, giveback level (>= entry + 100) exits before breakeven stop", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    entrySetup(s);
-    // Profit exactly +200: stop already at entry 111 (raised at
-    // +100), giveback armed with level 111 + 100 = 211. Falling
-    // to profit +100 (price 211) exits as takeProfitGiveback,
-    // never reaching the breakeven stop.
-    applyDashedCrossTick(s, tick(21, 311));
-    expect(s.open?.stopPrice).toBe(111);
-    expect(applyDashedCrossTick(s, tick(21, 212))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(21, 211))).toBe("exit");
-    expect(s.lastExit?.reason).toBe("takeProfitGiveback");
-    expect(s.lastExit?.gross).toBe(100);
-    expect(s.lastExit?.stopPrice).toBe(111);
-    expect(s.raisedStopExits).toBe(0);
-  });
-
-  test("gap through breakeven stop and giveback level names giveback (higher level)", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    entrySetup(s);
-    applyDashedCrossTick(s, tick(21, 412)); // +301: giveback level 261.5
-    expect(s.open?.stopPrice).toBe(111);
-    // Tick gaps straight to the entry price, through both levels;
-    // the giveback level (261.5) is higher and names the exit.
-    expect(applyDashedCrossTick(s, tick(21, 111))).toBe("exit");
-    expect(s.lastExit?.reason).toBe("takeProfitGiveback");
-    expect(s.lastExit?.stopPrice).toBe(111);
-    expect(s.lastExit?.gross).toBe(0);
-    const sum = summarizeDashedCross(s);
-    expect(sum.stopRaises).toBe(1);
-    expect(sum.byReason.takeProfitGiveback.closed).toBe(1);
-  });
-
-  test("raised breakeven stop survives JSON round-trip (checkpoint resume)", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    entrySetup(s);
-    applyDashedCrossTick(s, tick(21, 211)); // +100: raise to entry
-    const revived = JSON.parse(JSON.stringify(s)) as DashedCrossState;
-    expect(revived.open?.stopPrice).toBe(111);
-    expect(revived.stopRaises).toBe(1);
-    expect(applyDashedCrossTick(revived, tick(21, 111))).toBe("exit");
-    expect(revived.lastExit?.reason).toBe("stop");
-    expect(revived.raisedStopExits).toBe(1);
-  });
-});
-
-describe("B組 session-end forced close （夜盤05:00/日盤13:30, 2026-12-18)", () => {
-  // Real session offsets: night 0..839, day 840..1139 (13:30 = 1125).
-  const EPOCH_DAY = Math.floor(Date.UTC(2026, 0, 5) / 86400000);
-  function tickAt(
-    offset: number,
-    price: number,
-    dayOffset = 0,
-  ): DashedCrossTick {
-    seq++;
-    const base = (EPOCH_DAY + dayOffset) * 1140;
-    return {
-      ts: seq * 60000,
-      day: dayOffset === 0 ? "2026-01-05" : "2026-01-06",
-      price,
-      bucketS5: base + Math.floor(offset / 5) * 5,
-      bucketS60: base + Math.floor(offset / 60) * 60,
-    };
-  }
-  // Night entry: 60m bucket0 flat 120 （前前低120), bucket60 open
-  // 90 low 90 close 110 （下影線0, 距離10>0, wick top 90), key bar
-  // at offset120
-  // (89 -> 91 cross -> close 95), entry crossing key close 95 at 96.
-  function nightEntry(s: DashedCrossState, keyLow = 89) {
-    applyDashedCrossTick(s, tickAt(0, 120));
-    applyDashedCrossTick(s, tickAt(60, 90));
-    applyDashedCrossTick(s, tickAt(115, 110));
-    applyDashedCrossTick(s, tickAt(120, keyLow));
-    applyDashedCrossTick(s, tickAt(120, 91));
-    applyDashedCrossTick(s, tickAt(120, 95));
-    expect(applyDashedCrossTick(s, tickAt(125, 94))).toBeNull(); // armed
-    expect(applyDashedCrossTick(s, tickAt(125, 96))).toBe("entry");
-    expect(s.open?.entryPrice).toBe(96);
-  }
-
-  test("night position force-closed at last night tick when day session starts", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    nightEntry(s);
-    applyDashedCrossTick(s, tickAt(130, 140)); // last night tick
-    // First day-session tick reveals the night session ended.
-    expect(applyDashedCrossTick(s, tickAt(840, 150))).toBe("exit");
-    expect(s.open).toBeNull();
-    expect(s.lastExit?.reason).toBe("nightSessionEnd");
-    expect(s.lastExit?.exitPrice).toBe(140);
-    expect(s.lastExit?.gross).toBe(44);
-    // Highest holding tick 140 - entry 96; the revealing day tick
-    // at 150 is after the forced exit and must not count.
-    expect(s.lastExit?.maxProfit).toBe(44);
-    expect(s.lastExit?.exitBucketS).toBe(EPOCH_DAY * 1140 + 130);
-    const sum = summarizeDashedCross(s);
-    expect(sum.byReason.nightSessionEnd.closed).toBe(1);
-    expect(sum.byReason.nightSessionEnd.grossPnl).toBe(44);
-    expect(sum.closed).toBe(1);
-  });
-
-  test("day position force-closed at last tick before 13:30; tail arms no signal; night resumes", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    nightEntry(s);
-    applyDashedCrossTick(s, tickAt(130, 140));
-    expect(applyDashedCrossTick(s, tickAt(840, 150))).toBe("exit"); // night forced
-    // Rewind that revealing tick's bar effect by using a fresh day
-    // key bar in the next 5m bar is not possible (bar840 open is
-    // 150); instead verify the day forced close on a second state
-    // whose day entry follows the same path.
-    const s2 = createDashedCrossState("prev60WickTop");
-    // Key low 70 -> initial stop 70, so the last night tick at 80
-    // holds instead of stopping out.
-    nightEntry(s2, 70);
-    // Last night tick 80 closes bucket120 at open 70 low 70 close
-    // 80 （下影線 0); day key bar: 前前60K低 90, 距離 10 > 0, level 70.
-    applyDashedCrossTick(s2, tickAt(130, 80));
-    // Day first tick reveals the night session ended: forced exit
-    // stamped at 80; this tick opens the day key bar (dip 69).
-    expect(applyDashedCrossTick(s2, tickAt(840, 69))).toBe("exit");
-    expect(s2.lastExit?.reason).toBe("nightSessionEnd");
-    applyDashedCrossTick(s2, tickAt(840, 71));
-    applyDashedCrossTick(s2, tickAt(840, 95));
-    expect(applyDashedCrossTick(s2, tickAt(845, 94))).toBeNull(); // armed
-    expect(applyDashedCrossTick(s2, tickAt(845, 96))).toBe("entry");
-    applyDashedCrossTick(s2, tickAt(1120, 150)); // 13:25 bar, last before 13:30
-    // First 13:30 tail tick reveals the boundary: exit at 150.
-    expect(applyDashedCrossTick(s2, tickAt(1125, 160))).toBe("exit");
-    expect(s2.lastExit?.reason).toBe("daySessionEnd");
-    expect(s2.lastExit?.exitPrice).toBe(150);
-    expect(s2.lastExit?.gross).toBe(54);
-    expect(s2.lastExit?.exitBucketS).toBe(EPOCH_DAY * 1140 + 1120);
-    const armedBefore = s2.signalsArmed;
-    // Tail bar (level 69): dip 68, cross 70, close 94 > open 68 —
-    // a key bar, but in the tail it never arms.
-    applyDashedCrossTick(s2, tickAt(1130, 68));
-    applyDashedCrossTick(s2, tickAt(1130, 70));
-    applyDashedCrossTick(s2, tickAt(1130, 94));
-    // Revealing tick still in the tail: tail key bar never arms.
-    // It also closes the 1080 bucket at open 150, low 60, close 60
-    // （下影線 0), so the night key bar below passes the filter
-    // （前前60K低 69, 距離 9 > 0, level 60).
-    expect(applyDashedCrossTick(s2, tickAt(1135, 60))).toBeNull();
-    expect(s2.pending).toBeNull();
-    expect(s2.signalsArmed).toBe(armedBefore);
-    // Night session accepts signals again. Key bar: dip 59, cross
-    // up through 60, close 85.
-    applyDashedCrossTick(s2, tickAt(0, 59, 1));
-    applyDashedCrossTick(s2, tickAt(0, 61, 1));
-    applyDashedCrossTick(s2, tickAt(0, 85, 1));
-    expect(applyDashedCrossTick(s2, tickAt(5, 84, 1))).toBeNull();
-    expect(s2.pending?.keyClosePrice).toBe(85);
-    const sum = summarizeDashedCross(s2);
-    expect(sum.byReason.daySessionEnd.closed).toBe(1);
-    expect(sum.byReason.nightSessionEnd.closed).toBe(1);
-    expect(sum.closed).toBe(2);
-  });
-
-  test("pending signal kept across 13:30 tail (no tail entry), enters next session on a fresh cross", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    nightEntry(s, 70); // initial stop 70: last night tick 80 holds
-    applyDashedCrossTick(s, tickAt(130, 80)); // day key bar filter: 距離 10 > 下影線 0, level 70
-    expect(applyDashedCrossTick(s, tickAt(840, 69))).toBe("exit");
-    applyDashedCrossTick(s, tickAt(840, 71));
-    applyDashedCrossTick(s, tickAt(840, 95));
-    expect(applyDashedCrossTick(s, tickAt(845, 94))).toBeNull(); // armed, key close 95, key low 69
-    applyDashedCrossTick(s, tickAt(1120, 94)); // still pending before 13:30
-    // Tail tick crosses the key close: no entry in the tail, and
-    // the pending signal is kept (not cancelled above the key low).
-    expect(applyDashedCrossTick(s, tickAt(1125, 96))).toBeNull();
-    expect(s.open).toBeNull();
-    expect(s.pending?.keyClosePrice).toBe(95);
-    // Next night session: dip below the key close, then cross up.
-    expect(applyDashedCrossTick(s, tickAt(0, 94, 1))).toBeNull();
-    expect(applyDashedCrossTick(s, tickAt(0, 96, 1))).toBe("entry");
-    expect(s.open?.entryPrice).toBe(96);
-    // No bottom fractal has confirmed in this setup, so the
-    // initial stop falls back to the key bar low 69 (not the
-    // 13:30 tail bar's 96): a tick at the entry price holds, a
-    // tick at/below 69 stops out.
-    expect(s.open?.stopPrice).toBe(69);
-    expect(s.initialStopAtOrAboveEntry).toBe(0);
-    expect(s.initialStopFallbackEntries).toBe(2); // night + this entry
-    expect(applyDashedCrossTick(s, tickAt(0, 96, 1))).toBeNull();
-    expect(applyDashedCrossTick(s, tickAt(0, 69, 1))).toBe("exit");
-    expect(s.lastExit?.reason).toBe("stop");
-    expect(s.lastExit?.gross).toBe(-27);
-  });
-
-  test("flush at end of data force-closes; stop on last tick keeps stop reason", () => {
-    const s = createDashedCrossState("prev60WickTop");
-    nightEntry(s);
-    applyDashedCrossTick(s, tickAt(130, 140));
-    expect(flushDashedCrossSessionEnd(s)).toBe("exit");
-    expect(s.lastExit?.reason).toBe("nightSessionEnd");
-    expect(s.lastExit?.exitPrice).toBe(140);
-    expect(flushDashedCrossSessionEnd(s)).toBeNull();
-
-    const s2 = createDashedCrossState("prev60WickTop");
-    nightEntry(s2); // entry 96, stop = key bar low 89
-    expect(applyDashedCrossTick(s2, tickAt(130, 89))).toBe("exit");
-    expect(s2.lastExit?.reason).toBe("stop");
-    expect(applyDashedCrossTick(s2, tickAt(840, 150))).toBeNull();
-    expect(summarizeDashedCross(s2).closed).toBe(1);
-  });
-
-  test("A組 never force-closes at session end", () => {
-    const s = createDashedCrossState("prev60Close");
-    for (let i = 0; i < 12; i++) applyDashedCrossTick(s, tick(i, 100));
-    applyDashedCrossTick(s, tick(12, 99));
-    expect(applyDashedCrossTick(s, tick(12, 101))).toBe("entry"); // stop 99
-    // Jump to the day segment (offset 840) above the stop.
-    expect(applyDashedCrossTick(s, tickAt(840, 150))).toBeNull();
+describe("B組 entry: tick cross up through daily MAXMA only (2026-12-19)", () => {
+  test("previous tick <= MAXMA and this tick > MAXMA buys at that tick", () => {
+    const s = bState(100); // daily MAXMA = 100
+    expect(applyDashedCrossTick(s, tick(0, 99))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 100))).toBeNull(); // == MAXMA
+    expect(applyDashedCrossTick(s, tick(0, 101))).toBe("entry");
     expect(s.open?.entryPrice).toBe(101);
-    expect(flushDashedCrossSessionEnd(s)).toBeNull();
-    expect(s.open).not.toBeNull();
+    expect(s.open?.levelAtEntry).toBe(100); // that day's daily MAXMA
+    expect(s.open?.keyClosePrice).toBeNull(); // legacy field
+    expect(s.open?.entryAvgPrice).toBeNull();
+    expect(s.pending).toBeNull(); // no signal is ever armed
+    expect(s.signalsArmed).toBe(0);
+    expect(s.entries).toBe(1);
+  });
+
+  test("merely being above MAXMA never enters; a fresh cross is required", () => {
+    const s = bState(100);
+    // First tick already above MAXMA: no previous tick at/below.
+    expect(applyDashedCrossTick(s, tick(0, 150))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 160))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(1, 140))).toBeNull();
+    expect(s.open).toBeNull();
+    // Dip to MAXMA then cross up: entry.
+    expect(applyDashedCrossTick(s, tick(1, 100))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(1, 101))).toBe("entry");
+  });
+
+  test("crossing other levels below MAXMA enters nothing (no key bar/filter/average)", () => {
+    const s = bState(100);
+    // A strong intraday run that crosses every former key-bar /
+    // key-close / average level but stays at/below MAXMA.
+    for (const p of [50, 60, 70, 80, 90, 99, 100]) {
+      expect(applyDashedCrossTick(s, tick(0, p))).toBeNull();
+    }
+    expect(s.open).toBeNull();
+    expect(s.pending).toBeNull();
+    expect(s.keyBarsRejectedPrev60Filter).toBe(0);
+    expect(applyDashedCrossTick(s, tick(0, 101))).toBe("entry");
+  });
+
+  test("MAXMA is max(MA5, MA10, MA20) of completed daily closes", () => {
+    // Last 5 closes 200, earlier 15 closes 100:
+    // MA5 = 200, MA10 = 150, MA20 = 125 -> MAXMA 200.
+    const s = bState();
+    s.dailyCloses = [...Array(15).fill(100), ...Array(5).fill(200)];
+    expect(applyDashedCrossTick(s, tick(0, 199))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 200))).toBeNull(); // == MA5
+    expect(applyDashedCrossTick(s, tick(0, 201))).toBe("entry");
+    expect(s.open?.levelAtEntry).toBe(200);
+
+    // First 15 closes 200, last 5 closes 100:
+    // MA5 = 100, MA10 = 150, MA20 = 175 -> MAXMA 175.
+    const s2 = bState();
+    s2.dailyCloses = [...Array(15).fill(200), ...Array(5).fill(100)];
+    expect(applyDashedCrossTick(s2, tick(0, 174))).toBeNull();
+    expect(applyDashedCrossTick(s2, tick(0, 175))).toBeNull(); // == MA20
+    expect(applyDashedCrossTick(s2, tick(0, 176))).toBe("entry");
+    expect(s2.open?.levelAtEntry).toBe(175);
+  });
+
+  test("warm-up (< 20 completed trading days) blocks entry", () => {
+    const s = createDashedCrossState("prev60WickTop");
+    // 20 trading days closing at 100; on day 20 only 19 closes
+    // are completed before the day, so the cross cannot enter.
+    for (let d = 1; d <= 19; d++) {
+      const day = `2026-01-${String(d).padStart(2, "0")}`;
+      expect(applyDashedCrossTick(s, tick(d, 100, day))).toBeNull();
+    }
+    expect(
+      applyDashedCrossTick(s, tick(20, 99, "2026-01-20")),
+    ).toBeNull();
+    expect(
+      applyDashedCrossTick(s, tick(20, 101, "2026-01-20")),
+    ).toBeNull(); // warm-up: 19 completed closes
+    expect(s.open).toBeNull();
+    // Day 21: the 20th close (day 20's last tick 101) joins at
+    // rollover. MAXMA = max(MA5 100.2, MA10 100.1, MA20 100.05).
+    expect(
+      applyDashedCrossTick(s, tick(21, 100, "2026-01-21")),
+    ).toBeNull();
+    expect(
+      applyDashedCrossTick(s, tick(21, 101, "2026-01-21")),
+    ).toBe("entry");
+  });
+
+  test("previous trading day close joins at rollover; MAXMA fixed within the day", () => {
+    // Closes [100 x19, 300]: MA5 = 140, MA10 = 120, MA20 = 110.
+    const s = bState();
+    s.dailyCloses = [...Array(19).fill(100), 300];
+    expect(applyDashedCrossTick(s, tick(0, 139))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 140))).toBeNull(); // == MAXMA
+    expect(applyDashedCrossTick(s, tick(0, 139))).toBeNull();
+    // Intraday ticks never move today's threshold: still 140.
+    expect(applyDashedCrossTick(s, tick(0, 140))).toBeNull();
+    expect(s.open).toBeNull();
+    // Next trading day: yesterday's close 140 joins, the oldest
+    // 100 drops: closes [100 x18, 300, 140], MA5 = 148.
+    expect(
+      applyDashedCrossTick(s, tick(1, 147, "2026-01-06")),
+    ).toBeNull(); // prev 140 <= 148 but tick 147 <= 148
+    expect(
+      applyDashedCrossTick(s, tick(1, 149, "2026-01-06")),
+    ).toBe("entry");
+    expect(s.open?.levelAtEntry).toBe(148);
+  });
+
+  test("cross across a day boundary counts (prev tick vs new day's MAXMA)", () => {
+    const s = bState(100);
+    expect(applyDashedCrossTick(s, tick(0, 99, "2026-01-05"))).toBeNull();
+    // Day 2 MAXMA = max(99.8, 99.9, 99.95) = 99.95 after the 99
+    // close joins; prev tick 99 <= 99.95 < 100: entry on the
+    // new day's first tick.
+    expect(applyDashedCrossTick(s, tick(1, 100, "2026-01-06"))).toBe(
+      "entry",
+    );
+    expect(s.open?.entryDay).toBe("2026-01-06");
+  });
+
+  test("after an exit, re-entry needs a fresh cross", () => {
+    const s = bState(100);
+    applyDashedCrossTick(s, tick(0, 99));
+    expect(applyDashedCrossTick(s, tick(0, 101))).toBe("entry");
+    expect(s.open?.stopPrice).toBe(99); // entry bar formed low
+    // Profit +100 raises the stop to the entry price; falling
+    // back to it exits above MAXMA.
+    applyDashedCrossTick(s, tick(0, 201));
+    expect(applyDashedCrossTick(s, tick(0, 101))).toBe("exit");
+    expect(s.lastExit?.reason).toBe("stop");
+    // Still above MAXMA: no re-entry without a fresh cross.
+    expect(applyDashedCrossTick(s, tick(0, 105))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 110))).toBeNull();
+    expect(s.entries).toBe(1);
+    // Dip to MAXMA and cross again: re-entry. The same tick
+    // never both exits and enters (exit tick above did not).
+    expect(applyDashedCrossTick(s, tick(0, 100))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 102))).toBe("entry");
+    expect(s.entries).toBe(2);
+  });
+
+  test("crosses while holding do not add entries", () => {
+    const s = bState(100);
+    applyDashedCrossTick(s, tick(0, 90));
+    expect(applyDashedCrossTick(s, tick(0, 101))).toBe("entry");
+    // Dip below MAXMA but above the stop (90), cross again.
+    expect(applyDashedCrossTick(s, tick(0, 95))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 105))).toBeNull();
+    expect(s.entries).toBe(1);
+    expect(s.open?.entryPrice).toBe(101);
+  });
+
+  test("state survives JSON round-trip (checkpoint resume)", () => {
+    const s = bState(100);
+    applyDashedCrossTick(s, tick(0, 99));
+    expect(applyDashedCrossTick(s, tick(0, 101))).toBe("entry");
+    const revived = JSON.parse(JSON.stringify(s)) as DashedCrossState;
+    expect(revived.version).toBe(29);
+    expect(applyDashedCrossTick(revived, tick(1, 99))).toBe("exit");
+    expect(summarizeDashedCross(revived).grossPnl).toBe(-2);
+    expect(summarizeDashedCross(revived).pendingSignal).toBeNull();
+  });
+
+  test("60m MAXMA variant (test-only): cross of the bucket MAXMA enters, daily ignored", () => {
+    const s = bState(10000, "baseline", "none", "60m");
+    // 20 single-tick 60m buckets at 100; bucket 20's first tick
+    // completes the 20th close, so its MAXMA60 = 100.
+    for (let k = 0; k < 20; k++) {
+      expect(applyDashedCrossTick(s, tick(k * 12, 100))).toBeNull();
+    }
+    expect(applyDashedCrossTick(s, tick(20 * 12, 99))).toBeNull();
+    // Daily MAXMA is 10000 and irrelevant; crossing 100 enters.
+    expect(applyDashedCrossTick(s, tick(20 * 12, 101))).toBe("entry");
+    expect(s.open?.levelAtEntry).toBe(100);
+  });
+
+  test("60m MAXMA variant: warm-up (< 20 completed 60m bars) blocks", () => {
+    const s = bState(0, "baseline", "none", "60m");
+    for (let k = 0; k < 5; k++) {
+      applyDashedCrossTick(s, tick(k * 12, 100));
+    }
+    expect(applyDashedCrossTick(s, tick(5 * 12, 99))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(5 * 12, 101))).toBeNull();
+    expect(s.open).toBeNull();
   });
 });
 
-describe("B組 initial stop = most recent confirmed bottom fractal low （底分型；高於進場價改關鍵K低）", () => {
-  // 前前60K flat 200 (low 200); bucket 0 (bars 0..11) opens 150
-  // and closes 110, so the level for bars 12..23 is
-  // min(150, 110) = 110, 下影線 = 110 - bucket low, 距離 = 90
-  // (passes the filter for every setup below). Key bar 12:
-  // 108 -> 107 dip -> 112 cross -> close 114 (key low 107);
-  // bar 13 tick 113 arms, tick 115 crosses the key close and
-  // enters at 115. Only the bucket-0 bars differ per test.
-  function fractalEntry(bucket0: number[][]): DashedCrossState {
-    const s = createDashedCrossState("prev60WickTop");
-    prevPrevBucket(s, 200);
-    bucket0.forEach((prices, i) => {
-      for (const p of prices) applyDashedCrossTick(s, tick(i, p));
-    });
-    applyDashedCrossTick(s, tick(12, 108));
-    applyDashedCrossTick(s, tick(12, 107));
-    applyDashedCrossTick(s, tick(12, 112));
-    applyDashedCrossTick(s, tick(12, 114));
-    expect(applyDashedCrossTick(s, tick(13, 113))).toBeNull(); // armed
-    expect(s.pending?.keyClosePrice).toBe(114);
-    expect(applyDashedCrossTick(s, tick(13, 115))).toBe("entry");
-    expect(s.open?.entryPrice).toBe(115);
-    return s;
-  }
+describe("B組 initial stop = most recent confirmed bottom fractal low （底分型；高於進場價改進場當根5K低）", () => {
+  test("no confirmed bottom fractal yet: stop falls back to the entry bar formed low", () => {
+    const s = bState(100);
+    applyDashedCrossTick(s, tick(0, 95));
+    applyDashedCrossTick(s, tick(0, 99));
+    expect(applyDashedCrossTick(s, tick(0, 101))).toBe("entry");
+    expect(s.open?.stopPrice).toBe(95);
+    expect(s.initialStopFallbackEntries).toBe(1);
+    expect(s.initialStopKeyLowAboveEntryEntries).toBe(0);
+    expect(applyDashedCrossTick(s, tick(0, 96))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 95))).toBe("exit"); // <= stop
+    expect(s.lastExit?.gross).toBe(-6);
+  });
 
-  test("confirmed bottom fractal low is the stop, not the key/previous bar low", () => {
-    // Decline to bar 5 low 100 (candidate, 前H 110), bar 6
-    // H 120 > 110 confirms the bottom fractal at 100.
-    const s = fractalEntry([
-      [150], [140], [130], [120], [110], [105, 100],
-      [115, 120], [115], [115], [115], [115], [110],
-    ]);
+  test("entry tick is the entry bar low: stop equals entry, next tick at stop exits", () => {
+    const s = bState(100);
+    applyDashedCrossTick(s, tick(0, 100));
+    // Entry on the first tick of bar 1: formed low = entry price.
+    expect(applyDashedCrossTick(s, tick(1, 101))).toBe("entry");
+    expect(s.open?.stopPrice).toBe(101);
+    expect(s.initialStopAtOrAboveEntry).toBe(1);
+    expect(applyDashedCrossTick(s, tick(1, 101))).toBe("exit");
+    expect(s.lastExit?.gross).toBe(0);
+  });
+
+  test("confirmed bottom fractal low is the stop", () => {
+    const s = bState(112);
+    // Bar 0 high 110, bar 1 low 100 (candidate, 前H 110),
+    // bar 2 high 111 confirms when it completes.
+    applyDashedCrossTick(s, tick(0, 110));
+    applyDashedCrossTick(s, tick(1, 100));
+    applyDashedCrossTick(s, tick(2, 111));
+    // Bar 3 first tick completes bar 2 (fractal confirmed
+    // strictly before the entry bar) and sits at MAXMA.
+    expect(applyDashedCrossTick(s, tick(3, 112))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(3, 113))).toBe("entry");
     expect(s.open?.stopPrice).toBe(100);
-    expect(s.open?.initialStopPrice).toBe(100);
     expect(s.initialStopFallbackEntries).toBe(0);
     expect(s.initialStopKeyLowAboveEntryEntries).toBe(0);
-    const sum = summarizeDashedCross(s);
-    expect(sum.avgInitialStopDistance).toBe(15); // 115 - 100
-    expect(sum.initialStopFallbackEntries).toBe(0);
-    expect(sum.initialStopKeyLowAboveEntryEntries).toBe(0);
-    // Above the fractal low (below the key low 107): holding.
-    expect(applyDashedCrossTick(s, tick(13, 101))).toBeNull();
-    // Tick <= fractal low 100: stop exit.
-    expect(applyDashedCrossTick(s, tick(13, 100))).toBe("exit");
-    expect(s.lastExit?.reason).toBe("stop");
-    expect(s.lastExit?.gross).toBe(-15);
+    expect(summarizeDashedCross(s).avgInitialStopDistance).toBe(13);
+    expect(applyDashedCrossTick(s, tick(3, 101))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(3, 100))).toBe("exit");
+    expect(s.lastExit?.gross).toBe(-13);
   });
+
+  test("a bottom fractal confirming on the entry bar does not count", () => {
+    const s = bState(112);
+    applyDashedCrossTick(s, tick(0, 110));
+    applyDashedCrossTick(s, tick(1, 100)); // candidate low 100
+    // Bar 2 would confirm the bottom at its close (H 113 > 110),
+    // but the entry tick is inside bar 2, before confirmation:
+    // stop is the entry bar formed low 111, not the fractal 100.
+    applyDashedCrossTick(s, tick(2, 111));
+    expect(applyDashedCrossTick(s, tick(2, 113))).toBe("entry");
+    expect(s.open?.stopPrice).toBe(111);
+    expect(s.initialStopFallbackEntries).toBe(1);
+  });
+
+  // Fractal geometry setups: bars fed one array per 5m bar with
+  // MAXMA seeded above every setup price, then a cross entry.
+  function fractalEntry(
+    bars: number[][],
+    maxma: number,
+  ): DashedCrossState {
+    const s = bState(maxma);
+    bars.forEach((prices, i) => {
+      for (const p of prices) applyDashedCrossTick(s, tick(i, p));
+    });
+    const bar = bars.length;
+    expect(applyDashedCrossTick(s, tick(bar, maxma))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(bar, maxma + 1))).toBe("entry");
+    return s;
+  }
 
   test("the most recently confirmed bottom fractal wins over an earlier one", () => {
     // Bottom 80 confirms at bar 4 (H 115 > 前H 110); a second
     // bottom 95 confirms at bar 9 (H 104 > 前H 100).
-    const s = fractalEntry([
-      [150], [130], [110], [85, 80], [112, 115], [116, 114],
-      [108, 105], [100, 98], [96, 95], [102, 104], [108], [110],
-    ]);
-    expect(s.open?.stopPrice).toBe(95); // not 80, not key low 107
+    const s = fractalEntry(
+      [
+        [150], [130], [110], [85, 80], [112, 115], [116, 114],
+        [108, 105], [100, 98], [96, 95], [102, 104], [108], [110],
+      ],
+      120,
+    );
+    expect(s.open?.stopPrice).toBe(95); // not 80
     expect(s.initialStopFallbackEntries).toBe(0);
   });
 
@@ -1184,10 +557,13 @@ describe("B組 initial stop = most recent confirmed bottom fractal low （底分
     // bar 5 immediately follows the confirming bar, and bottom
     // 92 confirms at bar 6 — ranges overlap, so they merge and
     // retain 90 (the chart shows one 「底」 at 90, not 92).
-    const s = fractalEntry([
-      [150], [130], [110], [95, 90], [112, 115], [100, 92],
-      [116, 118], [112], [113], [114], [112], [110],
-    ]);
+    const s = fractalEntry(
+      [
+        [150], [130], [110], [95, 90], [112, 115], [100, 92],
+        [116, 118], [112], [113], [114], [112], [110],
+      ],
+      120,
+    );
     expect(s.open?.stopPrice).toBe(90); // merged, not raw latest 92
     expect(s.initialStopFallbackEntries).toBe(0);
   });
@@ -1198,71 +574,49 @@ describe("B組 initial stop = most recent confirmed bottom fractal low （底分
     // H 120 > prev H 100, and no bar back to the confirming
     // bar 4 has H > 120, so the candidate is abandoned — the
     // 70 low is not a bottom fractal even after price recovers.
-    const s = fractalEntry([
-      [150], [130], [110], [85, 80], [112, 115], [100, 98],
-      [120, 70], [121, 119], [115], [112], [111], [110],
-    ]);
+    const s = fractalEntry(
+      [
+        [150], [130], [110], [85, 80], [112, 115], [100, 98],
+        [120, 70], [121, 119], [115], [112], [111], [110],
+      ],
+      125,
+    );
     expect(s.open?.stopPrice).toBe(80); // not 70
     expect(s.initialStopFallbackEntries).toBe(0);
   });
 
-  test("a bottom fractal confirming on the key bar itself counts (before the entry bar)", () => {
-    // Bottom 80 confirms at bar 4; candidate low 90 （前H 112)
-    // forms at bar 6 and is confirmed by the key bar 12 itself
-    // (H 114 > 112, L 107 > 90) — confirmed before entry bar
-    // 13, so the stop is 90, not the earlier 80 or key low 107.
-    const s = fractalEntry([
-      [150], [130], [110], [85, 80], [112, 115], [112],
-      [95, 90], [108], [109], [110], [108], [110],
-    ]);
-    expect(s.open?.stopPrice).toBe(90);
-    expect(s.initialStopFallbackEntries).toBe(0);
-  });
-
-  test("fractal low above the entry price: initial stop uses the key bar low", () => {
-    // Bottom 120 confirms at bar 5 (H 145 > 前H 140); price
-    // then falls to the 110 close without confirming a newer
-    // bottom. The fractal low 120 is above the 115 entry, so
-    // the initial stop is the key bar low 107 instead.
-    const s = fractalEntry([
-      [170], [160], [150], [140], [125, 120], [142, 145],
-      [130], [120], [115], [112], [111], [110],
-    ]);
-    expect(s.open?.stopPrice).toBe(107);
-    expect(s.open?.initialStopPrice).toBe(107);
-    expect(s.initialStopAtOrAboveEntry).toBe(0);
-    expect(s.initialStopFallbackEntries).toBe(0);
+  test("fractal low above the entry price: stop uses the entry bar formed low", () => {
+    const s = bState(102);
+    // Bottom 105 confirms at bar 2 (H 111 > 前H 110).
+    applyDashedCrossTick(s, tick(0, 110));
+    applyDashedCrossTick(s, tick(1, 105));
+    applyDashedCrossTick(s, tick(2, 111));
+    // Price falls back to MAXMA; entry bar low forms at 101,
+    // entry at 103 — fractal low 105 is above the entry price.
+    expect(applyDashedCrossTick(s, tick(3, 102))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(3, 101))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(3, 103))).toBe("entry");
+    expect(s.open?.stopPrice).toBe(101); // entry bar low, not 105
     expect(s.initialStopKeyLowAboveEntryEntries).toBe(1);
-    const sum = summarizeDashedCross(s);
-    expect(sum.avgInitialStopDistance).toBe(8); // 115 - key low 107
-    expect(sum.initialStopKeyLowAboveEntryEntries).toBe(1);
-    // At the entry price and just above the key low: holding.
-    expect(applyDashedCrossTick(s, tick(13, 115))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(13, 108))).toBeNull();
-    // Tick <= key bar low 107: stop exit.
-    expect(applyDashedCrossTick(s, tick(13, 107))).toBe("exit");
-    expect(s.lastExit?.reason).toBe("stop");
-    expect(s.lastExit?.gross).toBe(-8);
+    expect(s.initialStopFallbackEntries).toBe(0);
+    expect(applyDashedCrossTick(s, tick(3, 102))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(3, 101))).toBe("exit");
+    expect(s.lastExit?.gross).toBe(-2);
   });
 
   test("fractal low exactly at the entry price: keep the fractal low", () => {
-    // Bottom 115 confirms at bar 5 (H 145 > 前H 140); price
-    // then falls to the 110 close without confirming a newer
-    // bottom. The fractal low equals the 115 entry, so it
-    // remains the stop (not the key bar low 107).
-    const s = fractalEntry([
-      [170], [160], [150], [140], [130, 115], [142, 145],
-      [130], [120], [115], [112], [111], [110],
-    ]);
-    expect(s.open?.stopPrice).toBe(115);
-    expect(s.open?.initialStopPrice).toBe(115);
+    const s = bState(102);
+    // Bottom 103 confirms at bar 2 (H 111 > 前H 110).
+    applyDashedCrossTick(s, tick(0, 110));
+    applyDashedCrossTick(s, tick(1, 103));
+    applyDashedCrossTick(s, tick(2, 111));
+    expect(applyDashedCrossTick(s, tick(3, 102))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(3, 103))).toBe("entry");
+    expect(s.open?.stopPrice).toBe(103); // fractal low, not bar low 102
     expect(s.initialStopAtOrAboveEntry).toBe(1);
-    expect(s.initialStopFallbackEntries).toBe(0);
     expect(s.initialStopKeyLowAboveEntryEntries).toBe(0);
-    expect(summarizeDashedCross(s).avgInitialStopDistance).toBe(0);
-    // Entry tick itself held; the next tick at the stop exits.
-    expect(applyDashedCrossTick(s, tick(13, 115))).toBe("exit");
-    expect(s.lastExit?.reason).toBe("stop");
+    expect(s.initialStopFallbackEntries).toBe(0);
+    expect(applyDashedCrossTick(s, tick(3, 103))).toBe("exit");
     expect(s.lastExit?.gross).toBe(0);
   });
 
@@ -1271,6 +625,7 @@ describe("B組 initial stop = most recent confirmed bottom fractal low （底分
     // completes, the simulator's most recent merged bottom
     // must equal the chart fractal computation over exactly
     // the completed prefix (same definition, no look-ahead).
+    // MAXMA seeded far above prices so no entry interferes.
     let seed = 123456789;
     const rand = () => {
       seed = (seed * 1103515245 + 12345) % 2147483648;
@@ -1287,7 +642,7 @@ describe("B組 initial stop = most recent confirmed bottom fractal low （底分
         o: price, h, l, c: price, v: 1,
       });
     }
-    let s = createDashedCrossState("prev60WickTop");
+    let s = bState(1000000000);
     const expectMatches = (completed: number) => {
       const bottoms = computeFractals(bars.slice(0, completed)).filter(
         (f) => f.kind === "bottom",
@@ -1319,110 +674,197 @@ describe("B組 initial stop = most recent confirmed bottom fractal low （底分
     expect(
       computeFractals(bars).filter((f) => f.kind === "bottom").length,
     ).toBeGreaterThan(20);
+    expect(s.entries).toBe(0);
+  });
+});
+
+describe("B組 exits: +100 breakeven raise + ladder giveback, no forced close", () => {
+  // Entry 101 over MAXMA 100, entry bar low 95 (initial stop).
+  function entered(): DashedCrossState {
+    const s = bState(100);
+    applyDashedCrossTick(s, tick(0, 95));
+    applyDashedCrossTick(s, tick(0, 99));
+    expect(applyDashedCrossTick(s, tick(0, 101))).toBe("entry");
+    expect(s.open?.stopPrice).toBe(95);
+    return s;
+  }
+
+  test("profit +99 does not raise; exactly +100 raises stop to entry price", () => {
+    const s = entered();
+    expect(applyDashedCrossTick(s, tick(0, 200))).toBeNull(); // +99
+    expect(s.open?.stopPrice).toBe(95);
+    expect(s.stopRaises).toBe(0);
+    expect(applyDashedCrossTick(s, tick(0, 201))).toBeNull(); // +100
+    expect(s.open?.stopPrice).toBe(101);
+    expect(s.stopRaises).toBe(1);
+  });
+
+  test("breakeven exit: max profit in [+100, +200), fall to entry exits at entry", () => {
+    const s = entered();
+    applyDashedCrossTick(s, tick(0, 201)); // raise to 101
+    expect(applyDashedCrossTick(s, tick(1, 102))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(1, 101))).toBe("exit");
+    expect(s.lastExit?.reason).toBe("stop");
+    expect(s.lastExit?.gross).toBe(0);
+    expect(s.raisedStopExits).toBe(1);
+  });
+
+  test("gap straight through the breakeven stop fills below entry", () => {
+    const s = entered();
+    applyDashedCrossTick(s, tick(0, 201));
+    expect(applyDashedCrossTick(s, tick(1, 90))).toBe("exit");
+    expect(s.lastExit?.reason).toBe("stop");
+    expect(s.lastExit?.gross).toBe(-11);
+  });
+
+  test("retained percentage tiers: 200->25% ... 1600->95% cap", () => {
+    expect(bGivebackRetainPct(0)).toBe(0);
+    expect(bGivebackRetainPct(199)).toBe(0);
+    expect(bGivebackRetainPct(200)).toBe(25);
+    expect(bGivebackRetainPct(299)).toBe(25);
+    expect(bGivebackRetainPct(300)).toBe(30);
+    expect(bGivebackRetainPct(400)).toBe(35);
+    expect(bGivebackRetainPct(500)).toBe(40);
+    expect(bGivebackRetainPct(600)).toBe(45);
+    expect(bGivebackRetainPct(1600)).toBe(95);
+    expect(bGivebackRetainPct(5000)).toBe(95);
+  });
+
+  test("max profit exactly +200: profit at 25% exits, above 25% holds", () => {
+    const s = entered();
+    applyDashedCrossTick(s, tick(0, 301)); // max profit 200
+    expect(applyDashedCrossTick(s, tick(1, 152))).toBeNull(); // +51 > 50
+    expect(applyDashedCrossTick(s, tick(1, 151))).toBe("exit"); // +50 = 25%
+    expect(s.lastExit?.reason).toBe("takeProfitGiveback");
+    expect(s.lastExit?.gross).toBe(50);
+    expect(s.lastExit?.maxProfit).toBe(200);
+  });
+
+  test("max profit +199 not armed; +300 tier keeps 30%", () => {
+    const s = entered();
+    applyDashedCrossTick(s, tick(0, 300)); // max +199, stop raised
+    expect(applyDashedCrossTick(s, tick(1, 120))).toBeNull(); // no giveback
+    applyDashedCrossTick(s, tick(1, 401)); // max +300, keep 30% -> 191
+    expect(applyDashedCrossTick(s, tick(2, 192))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(2, 191))).toBe("exit");
+    expect(s.lastExit?.reason).toBe("takeProfitGiveback");
+    expect(s.lastExit?.gross).toBe(90);
+  });
+
+  test("gap through breakeven stop and giveback level names giveback (higher level)", () => {
+    const s = entered();
+    applyDashedCrossTick(s, tick(0, 401)); // max +300, giveback level 191
+    expect(applyDashedCrossTick(s, tick(1, 90))).toBe("exit");
+    expect(s.lastExit?.reason).toBe("takeProfitGiveback");
+  });
+
+  test("position carries across sessions/days; only stop/giveback exits", () => {
+    const s = entered();
+    // Next trading days: no 05:00 / 13:30 forced close.
+    expect(
+      applyDashedCrossTick(s, tick(10, 110, "2026-01-06")),
+    ).toBeNull();
+    expect(
+      applyDashedCrossTick(s, tick(20, 105, "2026-01-07")),
+    ).toBeNull();
+    expect(s.open).not.toBeNull();
+    expect(
+      applyDashedCrossTick(s, tick(21, 95, "2026-01-07")),
+    ).toBe("exit"); // initial stop 95
+    expect(s.lastExit?.reason).toBe("stop");
+    expect(s.byReason.daySessionEnd.closed).toBe(0);
+    expect(s.byReason.nightSessionEnd.closed).toBe(0);
+  });
+
+  test("open trade at end stays open with floating P&L", () => {
+    const s = entered();
+    applyDashedCrossTick(s, tick(1, 150));
+    const sum = summarizeDashedCross(s);
+    expect(sum.closed).toBe(0);
+    expect(sum.openTrade?.entryPrice).toBe(101);
+    expect(sum.openTrade?.floatingGross).toBe(49);
+    expect(sum.pendingSignal).toBeNull();
   });
 });
 
 describe("B組 initial-stop analysis variants (2026-12-19, test-only)", () => {
-  // Same setup as the key-bar tests: 前前60K flat 120, 前60K open
-  // 90 / low 90 / close 110 (wick top 90, filter passes), key bar
-  // 12 dip 89 cross 91 close 95, entry bar 13 cross key close at
-  // 97, baseline initial stop = key bar low 89 (no bottom fractal
-  // confirmed yet), baseline distance 8.
+  // Entry 101 over MAXMA 100, entry bar low 95: baseline
+  // initial stop 95, distance 6.
   function variantEntry(variant: Parameters<typeof createDashedCrossState>[1]) {
-    const s = createDashedCrossState("prev60WickTop", variant);
-    prevPrevBucket(s, 120);
-    applyDashedCrossTick(s, tick(0, 90));
-    for (let i = 1; i < 11; i++) applyDashedCrossTick(s, tick(i, 100));
-    applyDashedCrossTick(s, tick(11, 110));
-    applyDashedCrossTick(s, tick(12, 89));
-    applyDashedCrossTick(s, tick(12, 91));
-    applyDashedCrossTick(s, tick(12, 95));
-    expect(applyDashedCrossTick(s, tick(13, 94))).toBeNull(); // armed
-    expect(applyDashedCrossTick(s, tick(13, 97))).toBe("entry");
+    const s = bState(100, variant);
+    applyDashedCrossTick(s, tick(0, 95));
+    applyDashedCrossTick(s, tick(0, 99));
+    expect(applyDashedCrossTick(s, tick(0, 101))).toBe("entry");
     return s;
   }
 
-  test("baseline (default) stop unchanged: key bar low 89, tick <= stop exits", () => {
+  test("baseline (default) stop: entry bar low 95, tick <= stop exits", () => {
     const s = variantEntry(undefined);
-    expect(s.open?.stopPrice).toBe(89);
-    expect(applyDashedCrossTick(s, tick(13, 89))).toBe("exit");
+    expect(s.open?.stopPrice).toBe(95);
+    expect(applyDashedCrossTick(s, tick(0, 95))).toBe("exit");
     expect(s.lastExit?.reason).toBe("stop");
   });
 
   test("floor60/floor100 widen the initial stop distance to at least 60/100", () => {
     const s60 = variantEntry("floor60");
-    expect(s60.open?.stopPrice).toBe(37); // 97 - 60, below baseline 89
-    expect(s60.open?.initialStopPrice).toBe(37);
-    // A tick through the baseline stop 89 no longer exits.
-    expect(applyDashedCrossTick(s60, tick(13, 89))).toBeNull();
-    expect(applyDashedCrossTick(s60, tick(13, 37))).toBe("exit");
+    expect(s60.open?.stopPrice).toBe(41); // 101 - 60, below baseline 95
+    expect(applyDashedCrossTick(s60, tick(0, 95))).toBeNull();
+    expect(applyDashedCrossTick(s60, tick(0, 41))).toBe("exit");
     expect(summarizeDashedCross(s60).avgInitialStopDistance).toBe(60);
 
     const s100 = variantEntry("floor100");
-    expect(s100.open?.stopPrice).toBe(-3); // 97 - 100
-    expect(applyDashedCrossTick(s100, tick(13, 37))).toBeNull();
+    expect(s100.open?.stopPrice).toBe(1); // 101 - 100
+    expect(applyDashedCrossTick(s100, tick(0, 41))).toBeNull();
   });
 
   test("floor never raises the stop when the baseline distance is already wider", () => {
-    const s = createDashedCrossState("prev60WickTop", "floor60");
-    prevPrevBucket(s, 120);
-    applyDashedCrossTick(s, tick(0, 90));
-    for (let i = 1; i < 11; i++) applyDashedCrossTick(s, tick(i, 100));
-    applyDashedCrossTick(s, tick(11, 110));
-    // Key bar dips to 20 (distance 77 > 60): floor60 keeps 20.
-    applyDashedCrossTick(s, tick(12, 20));
-    applyDashedCrossTick(s, tick(12, 91));
-    applyDashedCrossTick(s, tick(12, 95));
-    expect(applyDashedCrossTick(s, tick(13, 94))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(13, 97))).toBe("entry");
+    const s = bState(100, "floor60");
+    applyDashedCrossTick(s, tick(0, 20)); // entry bar low 20, distance 81
+    applyDashedCrossTick(s, tick(0, 99));
+    expect(applyDashedCrossTick(s, tick(0, 101))).toBe("entry");
     expect(s.open?.stopPrice).toBe(20);
   });
 
   test("buffer30 lowers the initial stop by exactly 30", () => {
     const s = variantEntry("buffer30");
-    expect(s.open?.stopPrice).toBe(59); // 89 - 30
-    expect(applyDashedCrossTick(s, tick(13, 89))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(13, 59))).toBe("exit");
-    expect(summarizeDashedCross(s).avgInitialStopDistance).toBe(38);
+    expect(s.open?.stopPrice).toBe(65); // 95 - 30
+    expect(applyDashedCrossTick(s, tick(0, 95))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 65))).toBe("exit");
+    expect(summarizeDashedCross(s).avgInitialStopDistance).toBe(36);
   });
 
   test("closeConfirm: intraday tick through stop holds; 5m close <= stop exits next tick", () => {
     const s = variantEntry("closeConfirm");
-    expect(s.open?.stopPrice).toBe(89); // same stop price as baseline
-    // Tick through the stop inside bar 13, bar closes back above.
-    expect(applyDashedCrossTick(s, tick(13, 88))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(13, 92))).toBeNull(); // bar 13 close 92
-    expect(applyDashedCrossTick(s, tick(14, 91))).toBeNull(); // no exit
+    expect(s.open?.stopPrice).toBe(95);
+    expect(applyDashedCrossTick(s, tick(0, 94))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 98))).toBeNull(); // bar 0 close 98
+    expect(applyDashedCrossTick(s, tick(1, 97))).toBeNull();
     expect(s.open).not.toBeNull();
-    // Bar 14 closes at 89 (<= stop 89): exit fills at bar 15's
-    // first tick whatever its price (90, back above the stop).
-    expect(applyDashedCrossTick(s, tick(14, 89))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(15, 90))).toBe("exit");
+    // Bar 1 closes at 95 (<= stop): exit fills at bar 2's first
+    // tick whatever its price (96, back above the stop).
+    expect(applyDashedCrossTick(s, tick(1, 95))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(2, 96))).toBe("exit");
     expect(s.lastExit?.reason).toBe("stop");
-    expect(s.lastExit?.exitPrice).toBe(90);
-    expect(s.lastExit?.gross).toBe(-7);
+    expect(s.lastExit?.exitPrice).toBe(96);
+    expect(s.lastExit?.gross).toBe(-5);
   });
 
   test("closeConfirm: breakeven stop also needs a close <= entry", () => {
     const s = variantEntry("closeConfirm");
-    // Profit +100 raises the stop to the entry price 97.
-    expect(applyDashedCrossTick(s, tick(13, 197))).toBeNull();
-    expect(s.open?.stopPrice).toBe(97);
-    expect(s.stopRaises).toBe(1);
-    // Tick at/below entry inside the bar does not exit...
-    expect(applyDashedCrossTick(s, tick(13, 96))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(13, 99))).toBeNull(); // close 99 > 97
-    expect(applyDashedCrossTick(s, tick(14, 98))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 201))).toBeNull(); // +100 raise
+    expect(s.open?.stopPrice).toBe(101);
+    expect(applyDashedCrossTick(s, tick(0, 100))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 103))).toBeNull(); // close 103
+    expect(applyDashedCrossTick(s, tick(1, 102))).toBeNull();
     expect(s.open).not.toBeNull();
-    // ...but a bar closing at 97 (<= raised stop) exits next tick.
-    expect(applyDashedCrossTick(s, tick(14, 97))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(15, 96))).toBe("exit");
+    expect(applyDashedCrossTick(s, tick(1, 101))).toBeNull(); // close 101
+    expect(applyDashedCrossTick(s, tick(2, 100))).toBe("exit");
     expect(s.lastExit?.reason).toBe("stop");
     expect(s.raisedStopExits).toBe(1);
   });
 
   test("atrFloor: stop distance floored at 0.5 x Wilder ATR14 of 60m bars", () => {
-    const s = createDashedCrossState("prev60WickTop", "atrFloor");
+    const s = bState(100000, "atrFloor");
     // 14 single-tick 60m buckets alternating 80/120 (last 120):
     // TRs are 0 (first bar H-L) then 13 x 40, seed ATR = 520/14.
     for (let k = 16; k >= 3; k--) {
@@ -1435,96 +877,265 @@ describe("B組 initial-stop analysis variants (2026-12-19, test-only)", () => {
     applyDashedCrossTick(s, tick(0, 90));
     for (let i = 1; i < 11; i++) applyDashedCrossTick(s, tick(i, 100));
     applyDashedCrossTick(s, tick(11, 110));
-    applyDashedCrossTick(s, tick(12, 89));
-    applyDashedCrossTick(s, tick(12, 91));
+    // Entry over a daily MAXMA of 96 (seeded directly; the
+    // threshold itself is not under test here).
+    s.dailyCloses = Array(20).fill(96);
     applyDashedCrossTick(s, tick(12, 95));
-    expect(applyDashedCrossTick(s, tick(13, 94))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(13, 97))).toBe("entry");
+    expect(applyDashedCrossTick(s, tick(12, 97))).toBe("entry");
     expect(s.atr60).toBeCloseTo(11720 / 343, 10);
-    // Floor 0.5 * ATR ~= 17.08 > baseline distance 8, so the stop
-    // drops from 89 to 97 - 5860/343 ~= 79.92.
+    // Floor 0.5 * ATR ~= 17.08 > baseline distance 2 (entry bar
+    // low 95), so the stop drops to 97 - 5860/343 ~= 79.92.
     expect(s.open?.stopPrice).toBeCloseTo(97 - 5860 / 343, 10);
-    expect(applyDashedCrossTick(s, tick(13, 89))).toBeNull();
-    expect(applyDashedCrossTick(s, tick(13, 79))).toBe("exit");
+    expect(applyDashedCrossTick(s, tick(12, 95))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(12, 79))).toBe("exit");
   });
 
   test("atrFloor before 14 completed 60m bars: no floor, baseline stop", () => {
     const s = variantEntry("atrFloor");
     expect(s.atr60).toBeNull();
-    expect(s.open?.stopPrice).toBe(89);
+    expect(s.open?.stopPrice).toBe(95);
+  });
+
+  test("floor50 widens the initial stop distance to at least 50", () => {
+    const s = variantEntry("floor50");
+    expect(s.open?.stopPrice).toBe(51); // min(95, 101 - 50)
+    expect(applyDashedCrossTick(s, tick(0, 95))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 52))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 51))).toBe("exit");
+    expect(s.lastExit?.reason).toBe("stop");
+    expect(summarizeDashedCross(s).avgInitialStopDistance).toBe(50);
+  });
+});
+
+describe("B組 exit/entry analysis variants (2026-12-19, test-only)", () => {
+  // Entry 101 over MAXMA 100, entry bar low 95 (initial stop),
+  // unless a variant changes the entry threshold itself.
+  function enteredWith(
+    analysis: Parameters<typeof createDashedCrossState>[4],
+  ): DashedCrossState {
+    const s = bState(100, "baseline", "none", "daily", analysis);
+    applyDashedCrossTick(s, tick(0, 95));
+    applyDashedCrossTick(s, tick(0, 99));
+    expect(applyDashedCrossTick(s, tick(0, 101))).toBe("entry");
+    expect(s.open?.stopPrice).toBe(95);
+    return s;
+  }
+
+  test("defaults equal baseline: no analysis fields carried", () => {
+    const s = bState(100);
+    expect(s.ladderVariant).toBeUndefined();
+    expect(s.breakevenTrigger).toBeUndefined();
+    expect(s.entryBufferPoints).toBeUndefined();
+    expect(s.exitVariant).toBeUndefined();
+    const explicit = bState(100, "baseline", "none", "daily", {
+      ladderVariant: "baseline",
+      breakevenTrigger: 100,
+      entryBufferPoints: 0,
+      exitVariant: "baseline",
+    });
+    expect(explicit.ladderVariant).toBeUndefined();
+    expect(explicit.breakevenTrigger).toBeUndefined();
+    expect(explicit.entryBufferPoints).toBeUndefined();
+    expect(explicit.exitVariant).toBeUndefined();
+  });
+
+  test("early100 ladder tiers: 100->25% 200->30% 300->35% cap 95% at 1500", () => {
+    expect(bGivebackRetainPct(99, "early100")).toBe(0);
+    expect(bGivebackRetainPct(100, "early100")).toBe(25);
+    expect(bGivebackRetainPct(199, "early100")).toBe(25);
+    expect(bGivebackRetainPct(200, "early100")).toBe(30);
+    expect(bGivebackRetainPct(300, "early100")).toBe(35);
+    expect(bGivebackRetainPct(1499, "early100")).toBe(90);
+    expect(bGivebackRetainPct(1500, "early100")).toBe(95);
+    expect(bGivebackRetainPct(5000, "early100")).toBe(95);
+  });
+
+  test("early150 ladder tiers: 150->25% 250->30% cap 95% at 1550", () => {
+    expect(bGivebackRetainPct(149, "early150")).toBe(0);
+    expect(bGivebackRetainPct(150, "early150")).toBe(25);
+    expect(bGivebackRetainPct(249, "early150")).toBe(25);
+    expect(bGivebackRetainPct(250, "early150")).toBe(30);
+    expect(bGivebackRetainPct(350, "early150")).toBe(35);
+    expect(bGivebackRetainPct(1550, "early150")).toBe(95);
+  });
+
+  test("early100: +100 arms ladder (level entry+25) and raises breakeven together", () => {
+    const s = enteredWith({ ladderVariant: "early100" });
+    expect(applyDashedCrossTick(s, tick(0, 201))).toBeNull(); // max +100
+    expect(s.open?.stopPrice).toBe(101); // breakeven raise, unchanged
+    expect(s.stopRaises).toBe(1);
+    expect(applyDashedCrossTick(s, tick(1, 127))).toBeNull(); // +26 > 25
+    expect(applyDashedCrossTick(s, tick(1, 126))).toBe("exit"); // +25 = 25%
+    expect(s.lastExit?.reason).toBe("takeProfitGiveback");
+    expect(s.lastExit?.gross).toBe(25);
+    expect(s.lastExit?.maxProfit).toBe(100);
+  });
+
+  test("early100: max +99 not armed; fall to entry is breakeven stop only after +100", () => {
+    const s = enteredWith({ ladderVariant: "early100" });
+    applyDashedCrossTick(s, tick(0, 200)); // max +99, no raise, no ladder
+    expect(s.open?.stopPrice).toBe(95);
+    expect(applyDashedCrossTick(s, tick(1, 101))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(1, 95))).toBe("exit");
+    expect(s.lastExit?.reason).toBe("stop");
+  });
+
+  test("early150: max +150 keeps 25%; max +149 holds through giveback zone", () => {
+    const s = enteredWith({ ladderVariant: "early150" });
+    applyDashedCrossTick(s, tick(0, 250)); // max +149, breakeven raised
+    expect(applyDashedCrossTick(s, tick(1, 120))).toBeNull(); // no ladder yet
+    applyDashedCrossTick(s, tick(1, 251)); // max +150, keep 25% -> 37.5
+    expect(applyDashedCrossTick(s, tick(2, 139))).toBeNull(); // +38 > 37.5
+    expect(applyDashedCrossTick(s, tick(2, 138))).toBe("exit"); // +37 <= 37.5
+    expect(s.lastExit?.reason).toBe("takeProfitGiveback");
+    expect(s.lastExit?.gross).toBe(37);
+  });
+
+  test("breakeven +50: exactly +50 raises; +49 does not; ladder still arms at +200", () => {
+    const s = enteredWith({ breakevenTrigger: 50 });
+    expect(applyDashedCrossTick(s, tick(0, 150))).toBeNull(); // +49
+    expect(s.open?.stopPrice).toBe(95);
+    expect(applyDashedCrossTick(s, tick(0, 151))).toBeNull(); // +50
+    expect(s.open?.stopPrice).toBe(101);
+    expect(applyDashedCrossTick(s, tick(1, 120))).toBeNull(); // no ladder
+    expect(applyDashedCrossTick(s, tick(1, 101))).toBe("exit");
+    expect(s.lastExit?.reason).toBe("stop");
+    expect(s.raisedStopExits).toBe(1);
+  });
+
+  test("breakeven +150: +100 does not raise; exactly +150 raises", () => {
+    const s = enteredWith({ breakevenTrigger: 150 });
+    expect(applyDashedCrossTick(s, tick(0, 201))).toBeNull(); // +100
+    expect(s.open?.stopPrice).toBe(95);
+    expect(s.stopRaises).toBe(0);
+    expect(applyDashedCrossTick(s, tick(0, 250))).toBeNull(); // +149
+    expect(s.open?.stopPrice).toBe(95);
+    expect(applyDashedCrossTick(s, tick(0, 251))).toBeNull(); // +150
+    expect(s.open?.stopPrice).toBe(101);
+    expect(s.stopRaises).toBe(1);
+  });
+
+  test("entry buffer +20: crosses MAXMA+20, merely crossing MAXMA does not enter", () => {
+    const s = bState(100, "baseline", "none", "daily", {
+      entryBufferPoints: 20,
+    });
+    applyDashedCrossTick(s, tick(0, 99));
+    expect(applyDashedCrossTick(s, tick(0, 101))).toBeNull(); // > MAXMA only
+    expect(applyDashedCrossTick(s, tick(0, 120))).toBeNull(); // = MAXMA+20
+    expect(s.open).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 121))).toBe("entry");
+    expect(s.open?.entryPrice).toBe(121);
+    expect(s.open?.levelAtEntry).toBe(120);
+  });
+
+  test("entry buffer +50: previous tick above MAXMA+50 blocks a fresh cross", () => {
+    const s = bState(100, "baseline", "none", "daily", {
+      entryBufferPoints: 50,
+    });
+    // First tick already above MAXMA+50: no previous tick, no entry;
+    // staying above never enters without a fresh cross.
+    expect(applyDashedCrossTick(s, tick(0, 151))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 160))).toBeNull();
+    expect(applyDashedCrossTick(s, tick(0, 150))).toBeNull(); // = MAXMA+50
+    expect(applyDashedCrossTick(s, tick(0, 151))).toBe("entry");
+    expect(s.open?.levelAtEntry).toBe(150);
+  });
+
+  test("minMaOnly: no stop/ladder; tick below daily MINMA exits, at MINMA holds", () => {
+    // Daily closes all 100: MAXMA = MINMA = 100.
+    const s = enteredWith({ exitVariant: "minMaOnly" });
+    // Through the baseline initial stop (95) would exit, but
+    // 96..100 are at/above MINMA: hold. (95 itself is < 100.)
+    expect(applyDashedCrossTick(s, tick(1, 100))).toBeNull(); // = MINMA
+    expect(s.open).not.toBeNull();
+    expect(applyDashedCrossTick(s, tick(1, 99))).toBe("exit"); // < MINMA
+    expect(s.lastExit?.reason).toBe("stop");
+    expect(s.lastExit?.gross).toBe(-2);
+    expect(s.byReason.takeProfitGiveback.closed).toBe(0);
+  });
+
+  test("minMaOnly: big winner held past ladder zone until MINMA break", () => {
+    const s = enteredWith({ exitVariant: "minMaOnly" });
+    applyDashedCrossTick(s, tick(0, 401)); // max +300, no ladder exit
+    expect(applyDashedCrossTick(s, tick(1, 150))).toBeNull(); // giveback zone
+    expect(applyDashedCrossTick(s, tick(1, 101))).toBeNull(); // breakeven zone
+    expect(s.stopRaises).toBe(0);
+    expect(applyDashedCrossTick(s, tick(2, 99))).toBe("exit");
+    expect(s.lastExit?.gross).toBe(-2);
+    expect(s.lastExit?.maxProfit).toBe(300);
+  });
+
+  test("minMaOnly: MINMA is min(MA5,MA10,MA20), fixed within the day", () => {
+    const s = bState(100, "baseline", "none", "daily", {
+      exitVariant: "minMaOnly",
+    });
+    // Last 20 closes: oldest 15 at 100, newest 5 at 120 ->
+    // MA5=120, MA10=110, MA20=105; MAXMA=120, MINMA=105.
+    s.dailyCloses = [...Array(15).fill(100), ...Array(5).fill(120)];
+    applyDashedCrossTick(s, tick(0, 119));
+    expect(applyDashedCrossTick(s, tick(0, 121))).toBe("entry");
+    expect(applyDashedCrossTick(s, tick(1, 106))).toBeNull(); // > MINMA 105
+    expect(applyDashedCrossTick(s, tick(1, 105))).toBeNull(); // = MINMA
+    expect(applyDashedCrossTick(s, tick(1, 104))).toBe("exit"); // < MINMA
+    expect(s.lastExit?.gross).toBe(-17);
   });
 });
 
 describe("B組 trend-filter analysis variants (2026-12-19, test-only)", () => {
-  // Same key-bar setup as the stop variants （前前60K flat 120,
-  // 前60K open 90 / low 90 / close 110, key bar 12 dip 89 cross
-  // 91 close 95), with the completed daily closes before the key
-  // bar's trading day preset directly. Ends on bar 13's first
-  // tick (94), which finalises the key bar: armed iff the trend
-  // gate is open.
-  function trendSetup(
+  // Daily MAXMA 100; the cross tick enters only when the trend
+  // gate from completed daily closes before today is open.
+  function trendCross(
     filter: Parameters<typeof createDashedCrossState>[2],
     closes: number[],
   ) {
-    const s = createDashedCrossState("prev60WickTop", "baseline", filter);
+    const s = bState(100, "baseline", filter);
     s.trendCloses = [...closes];
     s.trendDay = "2026-01-05";
-    prevPrevBucket(s, 120);
-    applyDashedCrossTick(s, tick(0, 90));
-    for (let i = 1; i < 11; i++) applyDashedCrossTick(s, tick(i, 100));
-    applyDashedCrossTick(s, tick(11, 110));
-    applyDashedCrossTick(s, tick(12, 89));
-    applyDashedCrossTick(s, tick(12, 91));
-    applyDashedCrossTick(s, tick(12, 95));
-    applyDashedCrossTick(s, tick(13, 94));
-    return s;
+    applyDashedCrossTick(s, tick(0, 99));
+    const r = applyDashedCrossTick(s, tick(0, 101));
+    return { s, r };
   }
   const up21 = Array.from({ length: 21 }, (_, i) => 100 + i); // 100..120
   const down21 = Array.from({ length: 21 }, (_, i) => 120 - i); // 120..100
   const flat21 = Array.from({ length: 21 }, () => 100);
+  const filters = [
+    "er20",
+    "closeAboveMa20",
+    "er20AndCloseAboveMa20",
+    "bullishMaAlignment",
+  ] as const;
 
   test("steady uptrend opens all four gates; entry unchanged", () => {
-    for (const f of [
-      "er20",
-      "closeAboveMa20",
-      "er20AndCloseAboveMa20",
-      "bullishMaAlignment",
-    ] as const) {
-      const s = trendSetup(f, up21);
-      expect(s.signalsArmed).toBe(1);
+    for (const f of filters) {
+      const { s, r } = trendCross(f, up21);
+      expect(r).toBe("entry");
       expect(s.keyBarsRejectedTrendFilter).toBe(0);
-      expect(applyDashedCrossTick(s, tick(13, 97))).toBe("entry");
-      expect(s.open?.stopPrice).toBe(89); // baseline stop untouched
+      expect(s.open?.stopPrice).toBe(99); // entry bar low
     }
   });
 
   test("flat closes reject all four gates (equality rejects)", () => {
-    for (const f of [
-      "er20",
-      "closeAboveMa20",
-      "er20AndCloseAboveMa20",
-      "bullishMaAlignment",
-    ] as const) {
-      const s = trendSetup(f, flat21);
-      expect(s.signalsArmed).toBe(0);
-      expect(s.pending).toBeNull();
-      expect(s.keyBarsRejectedTrendFilter).toBe(1);
-      // Crossing the would-be key close enters nothing.
-      expect(applyDashedCrossTick(s, tick(13, 97))).toBeNull();
+    for (const f of filters) {
+      const { s, r } = trendCross(f, flat21);
+      expect(r).toBeNull();
       expect(s.open).toBeNull();
+      expect(s.keyBarsRejectedTrendFilter).toBe(1);
+      // A later fresh cross is judged again and still blocked.
+      applyDashedCrossTick(s, tick(0, 100));
+      expect(applyDashedCrossTick(s, tick(0, 102))).toBeNull();
+      expect(s.keyBarsRejectedTrendFilter).toBe(2);
     }
   });
 
   test("steady downtrend: ER20 alone opens (directionless), T2/T3/T4 reject", () => {
-    const t1 = trendSetup("er20", down21);
-    expect(t1.signalsArmed).toBe(1);
+    expect(trendCross("er20", down21).r).toBe("entry");
     for (const f of [
       "closeAboveMa20",
       "er20AndCloseAboveMa20",
       "bullishMaAlignment",
     ] as const) {
-      const s = trendSetup(f, down21);
-      expect(s.signalsArmed).toBe(0);
+      const { s, r } = trendCross(f, down21);
+      expect(r).toBeNull();
       expect(s.keyBarsRejectedTrendFilter).toBe(1);
     }
   });
@@ -1533,53 +1144,49 @@ describe("B組 trend-filter analysis variants (2026-12-19, test-only)", () => {
     // Moves +6/-6/+6/-2 then flat: net +4, path 20, ER = 0.2.
     const exact = [100, 106, 100, 106, 104, ...Array(16).fill(104)];
     expect(exact.length).toBe(21);
-    expect(trendSetup("er20", exact).signalsArmed).toBe(0);
+    expect(trendCross("er20", exact).r).toBeNull();
     // Same shape ending 105: net +5, path 21, ER = 5/21 > 0.2.
     const above = [100, 106, 100, 106, 105, ...Array(16).fill(105)];
-    expect(trendSetup("er20", above).signalsArmed).toBe(1);
+    expect(trendCross("er20", above).r).toBe("entry");
   });
 
   test("warm-up rejects: T1/T3 need 21 closes, T2/T4 need 20", () => {
     const up20 = up21.slice(1); // 101..120
-    expect(trendSetup("er20", up20).signalsArmed).toBe(0);
-    expect(trendSetup("er20AndCloseAboveMa20", up20).signalsArmed).toBe(0);
-    expect(trendSetup("closeAboveMa20", up20).signalsArmed).toBe(1);
-    expect(trendSetup("bullishMaAlignment", up20).signalsArmed).toBe(1);
-    expect(trendSetup("closeAboveMa20", up20.slice(1)).signalsArmed).toBe(0);
+    expect(trendCross("er20", up20).r).toBeNull();
+    expect(trendCross("er20AndCloseAboveMa20", up20).r).toBeNull();
+    expect(trendCross("closeAboveMa20", up20).r).toBe("entry");
+    expect(trendCross("bullishMaAlignment", up20).r).toBe("entry");
+    expect(trendCross("closeAboveMa20", up20.slice(1)).r).toBeNull();
   });
 
   test("daily closes tracked from the tick stream across day rollover", () => {
-    const s = createDashedCrossState("prev60WickTop", "baseline", "er20");
+    const s = bState(100, "baseline", "er20");
     applyDashedCrossTick(s, tick(0, 100, "2026-01-05"));
     applyDashedCrossTick(s, tick(0, 103, "2026-01-05")); // day close 103
     expect(s.trendCloses).toEqual([]);
     applyDashedCrossTick(s, tick(1, 104, "2026-01-06"));
     expect(s.trendCloses).toEqual([103]);
     expect(s.trendDay).toBe("2026-01-06");
-    // Baseline tracks nothing.
-    const b = createDashedCrossState("prev60WickTop");
+    // Baseline tracks no trend closes, but the daily MAXMA
+    // threshold still tracks completed trading-day closes.
+    const b = bState();
+    b.dailyCloses = [];
     applyDashedCrossTick(b, tick(0, 100, "2026-01-05"));
     applyDashedCrossTick(b, tick(1, 104, "2026-01-06"));
     expect(b.trendCloses).toEqual([]);
     expect(b.trendDay).toBeNull();
-  });
-
-  test("armed pending survives into a gate-closed next day and still enters", () => {
-    const s = trendSetup("bullishMaAlignment", up21);
-    expect(s.pending).not.toBeNull();
-    // Next trading day: gate now judged on closes incl. 94 (the
-    // setup day's last tick) would close, but the accepted
-    // signal is kept and the key-close cross still enters.
-    expect(applyDashedCrossTick(s, tick(13, 97, "2026-01-06"))).toBe(
-      "entry",
-    );
+    expect(b.dailyCloses).toEqual([100]);
+    expect(b.dailyDay).toBe("2026-01-06");
   });
 
   test("JSON checkpoint round-trip keeps filter and closes", () => {
-    const s = trendSetup("er20", up21);
+    const s = bState(100, "baseline", "er20");
+    s.trendCloses = [...up21];
+    s.trendDay = "2026-01-05";
     const restored = JSON.parse(JSON.stringify(s)) as DashedCrossState;
     expect(restored.trendFilter).toBe("er20");
     expect(restored.trendCloses).toEqual(up21);
-    expect(applyDashedCrossTick(restored, tick(13, 97))).toBe("entry");
+    applyDashedCrossTick(restored, tick(0, 99));
+    expect(applyDashedCrossTick(restored, tick(0, 101))).toBe("entry");
   });
 });

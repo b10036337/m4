@@ -8,6 +8,7 @@
 import { describe, expect, test } from "bun:test";
 import {
 applyIndicatorToggle,
+buildBreakPrevLowVolSeries,
 buildEquityModel,
 buildLiveHourOhlSeries,
 buildPrevHourSeries,
@@ -89,6 +90,7 @@ describe("applyIndicatorToggle: mask mutual exclusion", () => {
     prevWick60: false,
     liveOhl60: false,
     bTrades: true,
+    breakPrevLowVol60: false,
     boll: false,
     vmc: false,
     fractal: false,
@@ -294,6 +296,65 @@ describe("buildPrevHourSeries: previous 60m close/wick from 5m bars", () => {
     const { closes, wicks } = buildPrevHourSeries(bars);
     expect(closes).toEqual([null, null, 22030]);
     expect(wicks[2]).toEqual({ low: 21990, high: 22010 });
+  });
+});
+
+// 破前60K低+爆量 (5m only, display only): marked when the 5m low is
+// strictly below the previous completed 60m low AND the volume ratio
+// （本根量 / 前20根5K平均量， current bar excluded) is strictly above
+// 2; equality on either side never marks; null while warming up.
+describe("buildBreakPrevLowVolSeries: break prev 60m low + volume ratio > 2", () => {
+  const DAY = 20000;
+  const sAt = (offset: number) => DAY * 1140 + offset;
+  const barAt = (offset: number, l: number, v: number): Bar => ({
+    s: sAt(offset),
+    day: "2024-10-04",
+    ts: 0,
+    contract: "TX",
+    o: 110,
+    h: 115,
+    l,
+    c: 110,
+    v,
+  });
+  // 20 prefix bars, all volume 10: the 08:45 bucket (12 bars, 60m low
+  // 100) plus 8 bars of the 09:45 bucket (low 105, above the previous
+  // low). The candidate at offset 940 is index 20, still in the 09:45
+  // bucket, so its 前60K低 is 100 and its baseline average is 10.
+  const prefix = [
+    ...Array.from({ length: 12 }, (_, i) => barAt(840 + i * 5, 100, 10)),
+    ...Array.from({ length: 8 }, (_, i) => barAt(900 + i * 5, 105, 10)),
+  ];
+
+  test("low below prev 60m low and ratio > 2 marks; warm-up bars are null", () => {
+    const series = buildBreakPrevLowVolSeries([...prefix, barAt(940, 99, 21)]);
+    expect(series[0]).toBeNull(); // no previous 60m bucket yet
+    expect(series[19]).toBeNull(); // only 19 previous bars
+    expect(series[20]).toEqual({ prevLow: 100, volumeRatio: 2.1, marked: true });
+  });
+
+  test("equality never marks: ratio exactly 2, or low exactly at prev low", () => {
+    expect(
+      buildBreakPrevLowVolSeries([...prefix, barAt(940, 99, 20)])[20],
+    ).toEqual({ prevLow: 100, volumeRatio: 2, marked: false });
+    expect(
+      buildBreakPrevLowVolSeries([...prefix, barAt(940, 100, 30)])[20],
+    ).toEqual({ prevLow: 100, volumeRatio: 3, marked: false });
+  });
+
+  test("break without 爆量 does not mark, and the baseline window slides", () => {
+    expect(
+      buildBreakPrevLowVolSeries([...prefix, barAt(940, 99, 15)])[20],
+    ).toEqual({ prevLow: 100, volumeRatio: 1.5, marked: false });
+    // After a 210-volume bar the next bar's baseline includes it:
+    // (19*10 + 210) / 20 = 20, so volume 30 is only ratio 1.5.
+    const series = buildBreakPrevLowVolSeries([
+      ...prefix,
+      barAt(940, 99, 210),
+      barAt(945, 99, 30),
+    ]);
+    expect(series[20]?.marked).toBe(true);
+    expect(series[21]).toEqual({ prevLow: 100, volumeRatio: 1.5, marked: false });
   });
 });
 

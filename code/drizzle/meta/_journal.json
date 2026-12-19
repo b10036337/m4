@@ -211,6 +211,69 @@
       "when": 1797610395779,
       "tag": "0030_b_initial_stop_key_low_when_fractal_above_entry_purge_cache",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1797637036636,
+      "tag": "0031_b_ladder_giveback_200_keep25_plus5_per100_cap95_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1797644793602,
+      "tag": "0032_b_average_price_entry_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1797647169646,
+      "tag": "0033_b_remove_entry_filter_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1797647917911,
+      "tag": "0034_b_pending_replacement_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1797648424148,
+      "tag": "0035_b_restore_entry_filter_keep_pending_replacement_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1797649723564,
+      "tag": "0036_b_remove_key_low_cancel_maxma_gate_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1797651470361,
+      "tag": "0037_b_daily_maxma_gate_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1797652326778,
+      "tag": "0038_b_remove_session_end_forced_close_purge_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1797656733438,
+      "tag": "0039_b_entry_daily_maxma_cross_only_purge_cache",
+      "breakpoints": true
     }
   ]
 }

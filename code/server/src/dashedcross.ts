@@ -15,41 +15,32 @@
 // exits at the next tick (the revealing tick; that exit wins over
 // the stop on the same tick).
 //
-// Variant "prev60WickTop" (B組, entry corrected 2026-12-17,
-// key bar additionally requires close > open since 2026-12-17,
-// and since 2026-12-18 a key-bar signal is only accepted when
-// 前60K收盤價 < 前前60K最低價 and the distance
-// （前前60K最低價 − 前60K收盤價） is greater than the previous
-// 60m bar's lower-wick length min（前60K開，收）− 前60K低
-// (replacing the same-day 前60K收盤價 < 前前60K收盤價 filter;
-// both 60m bars are relative to the 60m bucket containing the
-// key bar, so they are already fixed before the key bar starts):
-// the entry level is the
-// previous completed 60m bar's lower-wick top min(open, close) (the
-// cyan band's top edge). A 5m bar is a key bar （關鍵K) when a tick
-// inside it crosses up through the level (previous tick <= level <
-// this tick, level in effect for that tick), the bar closes above
-// the level, AND the bar closes above its own open (first tick
-// price; close <= open is not a key bar). The signal is only
-// accepted when that previous completed 60m bar (the one whose
-// wick top is the level) closed below the low of the completed
-// 60m bar before it by more than its own lower-wick length:
-// prev60Close < prevPrev60Low AND
-// (prevPrev60Low - prev60Close) >
-// (min(prev60Open, prev60Close) - prev60Low), both strict;
-// equality on either side, or no bar before the previous one,
-// rejects the signal — the next signal then needs a later key
-// bar, exactly as after a cancellation. A key bar confirmed while idle (flat with no pending
-// signal) only arms a pending signal — it does not enter. From the
-// next 5m bar on (the revealing tick is that bar's first tick, its
-// previous tick is the key close itself), a tick crossing up through
-// the key bar's close price (previous tick <= key close < this tick)
-// buys at that tick; a tick <= the key bar's full low before entry
-// cancels the signal. While a signal is pending, new key bars are
-// not accepted. Stop (changed 2026-12-18, replacing the low of
-// the 5m bar before the entry bar): initially the low price of
-// the most recent confirmed bottom fractal （底分型） before the
-// entry-trigger tick's 5m bar, judged on the continuous
+// Variant "prev60WickTop" (B組; the levelMode name is legacy —
+// entry redefined 2026-12-19, 只用 tick 上穿日K MAXMA 進場）:
+// while flat, a tick crossing up through the daily MAXMA buys
+// at that tick — previous tick <= daily MAXMA and this tick >
+// daily MAXMA, both compared against the MAXMA in effect for
+// this tick's trading day. Daily MAXMA = max(MA5, MA10, MA20)
+// over the closes of the last 5/10/20 COMPLETED trading days
+// before the tick's trading day (a trading day's close is its
+// last near-month tick price, appended when the next trading
+// day's first tick arrives, so the previous trading day's
+// close is included), a fixed threshold within the trading
+// day, known before it starts; fewer than 20 completed
+// trading days (warm-up) means no entry. That is the ONLY
+// entry condition: the former key bar （關鍵K), entry filter
+// （前60K收 < 前前60K低且距離 > 前60K下影線）, average-price
+// entry, pending signal and pending replacement were all
+// removed 2026-12-19 — no signal is ever armed or pending
+// (pending stays null, the legacy signal counters stay 0),
+// and merely being above MAXMA never enters: after an exit,
+// re-entry needs a fresh upward cross (a tick at/below that
+// day's MAXMA followed by a tick above it). Crossing across a
+// day boundary counts: the previous tick is the prior trading
+// day's last tick, compared against the NEW day's MAXMA.
+// Stop (unchanged exit rules): initially the low price of
+// the most recent confirmed bottom fractal （底分型） before
+// the entry tick's 5m bar, judged on the continuous
 // non-empty completed 5m bar sequence (empty buckets skipped,
 // across days/sessions, no reset) with exactly the chart's
 // fractal definition (indicators.ts computeFractals, bottom
@@ -69,79 +60,68 @@
 // one fractal retaining the lower low, exactly as drawn; the
 // stop is that merged fractal's low as known before the entry
 // bar starts (confirming bar strictly before the entry bucket,
-// so no look-ahead; a fractal confirming while a signal is
-// pending counts, one confirming on/after the entry bar does
-// not), unless that fractal low is strictly above the entry
-// tick's price — then the initial stop is the key bar's full
-// low instead (changed 2026-12-19, counted in
+// so no look-ahead), unless that fractal low is strictly above
+// the entry tick's price — then the initial stop is the entry
+// 5m bar's own low formed up to and including the entry tick
+// instead (changed 2026-12-19, replacing the removed key
+// bar's low; counted in
 // initialStopKeyLowAboveEntryEntries; a fractal low exactly at
 // the entry price is kept as the stop). With no confirmed
 // bottom fractal yet, the initial stop also falls back to the
-// key bar's full low (counted separately in
+// entry bar's formed low (counted separately in
 // initialStopFallbackEntries). The initial stop therefore never
-// sits above the entry price; when it equals it, the first
-// holding tick at/below it exits — the entry tick itself never
-// exits. Once a holding tick's profit reaches
-// +100 (tick price >= entry price + 100, changed 2026-12-18,
-// replacing the +300 raise to entry + 100), the stop rises to
-// the entry price itself (breakeven) and stays there (only when
-// that is higher than the initial stop; an initial stop already
-// at the entry price is unchanged). A holding tick
-// <= stop exits, so a breakeven exit fills at/below the entry
-// price (a gap straight through it can fill below). The
-// pre-entry cancellation level stays the key bar's full low. Take-profit (ladder giveback, changed 2026-12-18,
-// replacing the single +300 / shrink-to-70% rule): track the
+// sits above the entry price; when it equals it (the entry
+// tick is the entry bar's low so far, or the fractal low
+// equals the entry price), the first holding tick at/below it
+// exits — the entry tick itself never exits. Once a holding
+// tick's profit reaches +100 (tick price >= entry price + 100),
+// the stop rises to the entry price itself (breakeven) and
+// stays there (only when that is higher than the initial stop;
+// an initial stop already at the entry price is unchanged). A
+// holding tick <= stop exits, so a breakeven exit fills
+// at/below the entry price (a gap straight through it can fill
+// below).
+// Take-profit (ladder giveback, changed 2026-12-19): track the
 // position's maximum tick profit (highest holding tick - entry
-// price). The retained fraction depends on the tier the current
-// maximum sits in: maximum >= 600 keeps 90% (giveback 10%),
-// >= 400 keeps 70% (giveback 30%), >= 200 keeps 50% (giveback
-// 50%); a tick whose profit has shrunk to <= that fraction of
-// the maximum exits at that tick. As the maximum grows into a
-// higher tier the fraction steps up with it. Before the maximum
-// reaches +200 only the stop exits (the initial stop, raised
-// to the entry price once profit reaches +100, when that
-// raises it at all).
-// Stop and take-profit: whichever level is higher is hit first on
-// the way down and names the exit (the giveback level entry +
-// retained fraction of max profit >= entry + 100 once armed sits
-// above the raised breakeven stop at the entry price, so once
-// the maximum profit has reached +200 the giveback exits first
-// and breakeven stop exits only occur when the maximum profit
-// stayed in [+100, +200); the initial stop never sits above
-// the entry price, so it cannot sit above the giveback level;
-// ties name the stop). After an
-// exit or a cancellation, the next signal needs a new key bar whose
-// upward cross tick is after that exit/cancellation tick.
+// price). The retained percentage depends on the tier the
+// current maximum sits in: maximum >= 200 keeps 25%, and every
+// further +100 of maximum raises the retained percentage by
+// 5 points (>= 300 keeps 30%, >= 400 keeps 35%, >= 500 keeps
+// 40%, >= 600 keeps 45%, ...), capped at 95% (reached at
+// maximum >= 1600); a tick whose profit has shrunk to <= that
+// percentage of the maximum exits at that tick. As the maximum
+// grows into a higher tier the percentage steps up with it.
+// Before the maximum reaches +200 only the stop exits (the
+// initial stop, raised to the entry price once profit reaches
+// +100, when that raises it at all).
+// Stop and take-profit: whichever level is higher is hit first
+// on the way down and names the exit (the giveback level entry
+// + retained percentage of max profit >= entry + 50 once armed
+// sits above the raised breakeven stop at the entry price, so
+// once the maximum profit has reached +200 the giveback exits
+// first and breakeven stop exits only occur when the maximum
+// profit stayed in [+100, +200); the initial stop never sits
+// above the entry price, so it cannot sit above the giveback
+// level; ties name the stop). After an exit, the next entry
+// needs a fresh tick cross up through that day's daily MAXMA.
 //
-// Session-end forced close (B組 only, added 2026-12-18): a B
-// position still open at the end of a session is force-closed at
-// that session's last tick price — night session 05:00 (the last
-// night tick, including a 05:00:00 closing tick), day session
-// 13:30 (the last tick before 13:30:00; day trading itself runs to
-// 13:45). Exit reasons nightSessionEnd / daySessionEnd. The forced
-// exit is recognised when the first tick of the next segment
-// arrives (or via flushDashedCrossSessionEnd at the end of a
-// trading day / of the data) but is stamped on the session's last
-// tick itself. After 13:30 the rest of that day session accepts no
-// new B entry and arms no new pending signal (whether or not a
-// position was actually force-closed at 13:30); signal acceptance
-// resumes at the next session （夜盤→日盤、日盤→夜盤）. A pending
-// signal armed before the boundary is kept across sessions exactly
-// as before (it can still be cancelled by a tick at/below the key
-// low, and entry still needs an actual upward cross of the key
-// close in a later session). A stop/giveback exit on the session's
-// last tick itself keeps its own reason — forced close only
-// applies when still holding after that tick.
+// No session-end forced close (removed 2026-12-19, 關掉換盤
+// 強制平倉）: a B position carries across sessions and trading
+// days （跨盤續抱） until its stop or ladder giveback exits; the
+// night 05:00 / day 13:30 boundaries close nothing, and the
+// 13:30-13:45 day-session tail takes entries exactly like any
+// other time. The legacy exit reasons daySessionEnd /
+// nightSessionEnd stay in the type/statistics for shape
+// compatibility but are never produced any more (always 0).
 //
 // Both variants: one tick never both enters and exits; crossing
-// across a day boundary counts (previous tick is the prior trading
-// day's last tick); the first 60m bucket of history has no level, so
-// no entry. Statistics: closed trades only for P&L/win-rate/
-// drawdown; win = gross > 0 (panel convention), net wins (gross > 4)
-// also tracked. Costs 2 pts/side (4 pts round trip). Year/segment
-// attribution by exit trading day. An open trade at the end is
-// reported separately with its floating P&L at the last tick, never
-// counted as closed.
+// across a day boundary counts (previous tick is the prior
+// trading day's last tick). Statistics: closed trades only for
+// P&L/win-rate/drawdown; win = gross > 0 (panel convention),
+// net wins (gross > 4) also tracked. Costs 2 pts/side (4 pts
+// round trip). Year/segment attribution by exit trading day.
+// An open trade at the end is reported separately with its
+// floating P&L at the last tick, never counted as closed.
 
 export interface DashedCrossTick {
   ts: number;
@@ -155,7 +135,7 @@ export interface DashedCrossTick {
   /**
    * Index of this tick within its trading day's tick stream, when the
    * caller counts them (B trade markers). The B entry fill is the
-   * tick that crosses up through the key bar's close, so the entry
+   * tick that crosses up through the daily MAXMA, so the entry
    * stamp is that tick's own index.
    */
   dayTickIdx?: number | null;
@@ -168,27 +148,28 @@ export type DashedCrossExitReason =
   | "daySessionEnd"
   | "nightSessionEnd";
 
-/** Which previous-60m level the entry tick must cross up through. */
+/** A組 crosses the previous 60m close; B組 ("prev60WickTop", legacy
+ * name) crosses the daily MAXMA — see the module header. */
 export type DashedCrossLevelMode = "prev60Close" | "prev60WickTop";
 
 /**
  * B組 initial-stop analysis variants (2026-12-19, test-only — the
  * chart/markers/ledger always run "baseline", the current B
- * definition; every other B rule — entry filter, +100 breakeven
- * raise, ladder giveback, session-end forced close — is unchanged
- * in all variants):
+ * definition; every other B rule — daily-MAXMA cross entry, +100
+ * breakeven raise, ladder giveback, no session-end forced close —
+ * is unchanged in all variants):
  * - "baseline": initial stop as defined above （底分型低， above
- *   entry -> key bar low), tick <= stop exits.
- * - "floor60" / "floor100": initial stop distance floored at
- *   60 / 100 points: stop = min(baseline stop, entry - 60 / 100).
+ *   entry -> entry bar low), tick <= stop exits.
+ * - "floor50" / "floor60" / "floor100": initial stop distance
+ *   floored at 50 / 60 / 100 points:
+ *   stop = min(baseline stop, entry - 50 / 60 / 100).
  * - "buffer30": initial stop = baseline stop - 30 points.
  * - "closeConfirm": same initial stop price, but the stop exits
  *   only when a completed 5m bar closes <= the current stop price
  *   (initial or raised breakeven), filling at the next tick (the
  *   revealing tick); intraday ticks through the stop do not exit.
- *   Giveback and session-end exits stay tick-based and can still
- *   fire first (a session-end flush on the revealing tick closes
- *   as session-end before the close confirmation is judged).
+ *   The giveback exit stays tick-based and can still fire
+ *   first.
  * - "atrFloor": initial stop distance floored at 0.5 x Wilder
  *   ATR14 of completed non-empty 60m bars as known at the entry
  *   tick (TR = max(H-L, |H-prevC|, |L-prevC|), first bar TR = H-L,
@@ -198,6 +179,7 @@ export type DashedCrossLevelMode = "prev60Close" | "prev60WickTop";
  */
 export type DashedCrossStopVariant =
   | "baseline"
+  | "floor50"
   | "floor60"
   | "floor100"
   | "buffer30"
@@ -207,17 +189,17 @@ export type DashedCrossStopVariant =
 /**
  * B組 trend-filter analysis variants (2026-12-19, test-only — the
  * chart/markers/ledger always run "none", the current B
- * definition; every other B rule — entry filter, initial stop,
- * +100 breakeven raise, ladder giveback, session-end forced
- * close — is unchanged in all variants). A key-bar signal is
- * accepted (pending armed) only when the trend gate for the key
- * bar's trading day is open; the gate reads only completed daily
- * closes BEFORE that trading day (daily close = that trading
- * day's last near-month tick price, tracked from the tick stream
- * itself), so it is fixed before the day starts and uses no
- * forming-bar / future data. A signal armed while the gate is
- * open stays pending across sessions/days exactly as baseline —
- * the gate judges signal acceptance, not the later entry tick.
+ * definition; every other B rule — daily-MAXMA cross entry,
+ * initial stop, +100 breakeven raise, ladder giveback, no
+ * session-end forced close — is unchanged in all variants). A
+ * MAXMA-cross entry is taken only when the trend gate for the
+ * entry tick's trading day is open; the gate reads only completed
+ * daily closes BEFORE that trading day (daily close = that
+ * trading day's last near-month tick price, tracked from the tick
+ * stream itself), so it is fixed before the day starts and uses
+ * no forming-bar / future data. A cross on a gate-closed day
+ * enters nothing (counted in keyBarsRejectedTrendFilter); a
+ * later fresh cross on a gate-open day is needed.
  * Warm-up (not enough completed closes) rejects, like a failing
  * value. All comparisons strict; equality rejects.
  * - "none": baseline, no trend gate.
@@ -240,6 +222,72 @@ export type DashedCrossTrendFilter =
   | "er20AndCloseAboveMa20"
   | "bullishMaAlignment";
 
+/**
+ * B組 MAXMA entry timeframe (2026-12-19 — the chart/markers/
+ * ledger always run "daily", the current B definition; "60m" is
+ * a test-only analysis variant; every other B rule — initial
+ * stop, +100 breakeven raise, ladder giveback, no session-end
+ * forced close — is unchanged in both):
+ * - "daily": baseline. Entry is the tick cross up through the
+ *   daily MAXMA = max(MA5, MA10, MA20) over the last completed
+ *   trading-day closes before the tick's trading day (previous
+ *   trading day included, fixed within the day, warm-up < 20
+ *   completed trading days blocks): previous tick <= MAXMA and
+ *   this tick > MAXMA.
+ * - "60m": analysis variant. Entry is the tick cross up through
+ *   the MAXMA of its own 60m bucket = max(MA5, MA10, MA20) over
+ *   the closes of the last completed non-empty 60m bars before
+ *   that bucket (empty buckets skipped), fixed within the
+ *   bucket, warm-up < 20 completed 60m bars blocks: previous
+ *   tick <= that MAXMA and this tick > it.
+ */
+export type DashedCrossMaxMaGate = "daily" | "60m";
+
+/**
+ * B組 ladder-giveback start analysis variants (2026-12-19,
+ * test-only — the chart/markers/ledger always run "baseline",
+ * the current B definition; entry, initial stop and the +100
+ * breakeven raise are unchanged in all variants). The whole
+ * ladder shifts earlier by the start difference: retained
+ * percentage = 25% at the start tier, +5 points per further
+ * +100 of maximum tick profit, capped at 95%.
+ * - "baseline": arms at maximum >= 200 (25%), >= 300 keeps
+ *   30%, >= 400 keeps 35%, ..., cap 95% from >= 1600.
+ * - "early100": arms at maximum >= 100 (25%), >= 200 keeps
+ *   30%, >= 300 keeps 35%, ..., cap 95% from >= 1500. Note a
+ *   tick reaching exactly +100 profit simultaneously triggers
+ *   the (unchanged) breakeven raise to the entry price and
+ *   arms the ladder with its giveback level at entry + 25
+ *   (25% of the +100 maximum), above the breakeven stop.
+ * - "early150": arms at maximum >= 150 (25%), >= 250 keeps
+ *   30%, >= 350 keeps 35%, ..., cap 95% from >= 1550.
+ */
+export type DashedCrossLadderVariant = "baseline" | "early100" | "early150";
+
+/**
+ * B組 exit-rule analysis variants (2026-12-19, test-only — the
+ * chart/markers/ledger always run "baseline", the current B
+ * definition; entry is unchanged in both):
+ * - "baseline": initial bottom-fractal stop (entry-bar-low
+ *   fallback) + breakeven raise + ladder giveback, as defined
+ *   in the module header.
+ * - "minMaOnly": the ONLY exit is a holding tick falling
+ *   below the daily MINMA = min(MA5, MA10, MA20) over the last
+ *   completed trading-day closes before the tick's trading
+ *   day (previous trading day included, fixed within the day,
+ *   the same closes/warm-up as the daily MAXMA entry): a tick
+ *   strictly below that day's MINMA exits at that tick
+ *   (state-triggered, so a gap straight below MINMA — or a
+ *   new day whose MINMA jumps above the price — exits on the
+ *   first such tick; a tick exactly at MINMA holds). No
+ *   initial stop, no breakeven raise, no ladder giveback;
+ *   the recorded stop price stays the baseline initial stop
+ *   for shape compatibility but never exits. Exits are named
+ *   "stop" in the statistics (the only exit reason this
+ *   variant produces).
+ */
+export type DashedCrossExitVariant = "baseline" | "minMaOnly";
+
 export interface DashedCrossOpenTrade {
   entryTs: number;
   entryDay: string;
@@ -256,18 +304,21 @@ export interface DashedCrossOpenTrade {
    * Stop price: A組 the entry 5m bar's low formed up to the entry
    * tick; B組 initially the low of the most recent confirmed
    * bottom fractal before the entry bar when it is at/below the
-   * entry price, otherwise the key bar low (also when no bottom
-   * fractal has confirmed yet), raised to the entry price
+   * entry price, otherwise the entry bar's formed low (also when
+   * no bottom fractal has confirmed yet), raised to the entry price
    * (breakeven) once a holding tick's profit reaches +100 (when
    * that is higher).
    */
   stopPrice: number;
   /** Stop price at entry, before any +100 breakeven raise. */
   initialStopPrice: number;
-  /** Entry level value crossed at entry (B組： the wick top). */
+  /** Entry level value crossed at entry (B組： that day's daily
+   * MAXMA, may be fractional; A組： the previous 60m close). */
   levelAtEntry: number;
-  /** B組： the key bar's close price the entry tick crossed up through; null for A組. */
+  /** Legacy (key-bar entry removed 2026-12-19): always null. */
   keyClosePrice: number | null;
+  /** Legacy (average-price entry removed 2026-12-19): always null. */
+  entryAvgPrice: number | null;
   /** 5m bucket key (s) of the entry tick's bar. */
   entryBucketS: number;
   /** Completed 5m bars since entry (the entry bar counts when it closes). */
@@ -276,8 +327,9 @@ export interface DashedCrossOpenTrade {
    * B組 maximum tick profit since entry (highest holding tick price
    * - entry price, at least 0); the ladder giveback take-profit
    * exits once this reaches +200 and the current tick profit
-   * shrinks to <= the retained fraction of it for its tier
-   * (>= 600: 90%, >= 400: 70%, >= 200: 50%). Always 0 for A組.
+   * shrinks to <= the retained percentage of it for its tier
+   * (>= 200: 25%, +5 points per further +100 of maximum,
+   * capped at 95% from >= 1600). Always 0 for A組.
    */
   maxProfit: number;
   /**
@@ -288,11 +340,28 @@ export interface DashedCrossOpenTrade {
   stopCloseConfirmed?: boolean;
 }
 
-/** B組 pending signal armed by a confirmed key bar, awaiting entry. */
+/** Legacy B組 pending signal shape (key-bar entry removed
+ * 2026-12-19): kept for checkpoint/summary shape compatibility;
+ * pending is always null now. */
 export interface DashedCrossPendingSignal {
-  /** Key bar close price: entry on a tick crossing up through it. */
+  /** Key bar close price: entry on a tick crossing up through it (unless avgEntryPrice is set). */
   keyClosePrice: number;
-  /** Key bar full low: cancel on a tick <= it before entry. */
+  /**
+   * Average-price entry (2026-12-19): set when keyClosePrice >
+   * prev60ClosePrice + 100 — entry then requires a tick pulling
+   * back up through this average (key close + prev60Close) / 2
+   * after first falling below it (previous tick < average AND
+   * this tick > average, both strict), filling at that tick.
+   * Null keeps the original key-close cross entry.
+   */
+  avgEntryPrice: number | null;
+  /** Previous 60m bar's close relative to the key bar's bucket （前60K收盤價）. */
+  prev60ClosePrice: number;
+  /**
+   * Key bar full low. No longer a pre-entry cancellation level
+   * (removed 2026-12-19); kept as the initial-stop fallback
+   * (no confirmed bottom fractal yet, or its low above entry).
+   */
   stopPrice: number;
   /** Wick-top level the key bar crossed. */
   level: number;
@@ -311,6 +380,8 @@ export interface DashedCrossClosedTrade {
   stopPrice: number;
   levelAtEntry: number;
   keyClosePrice: number | null;
+  /** Legacy average-price entry level; always null now. */
+  entryAvgPrice: number | null;
   entryBucketS: number;
   exitTs: number;
   exitDay: string;
@@ -323,8 +394,7 @@ export interface DashedCrossClosedTrade {
    * B組出場前最高獲利（浮盈）: maximum tick profit while holding
    * (highest holding tick price - entry price, entry tick included
    * so at least 0; the exit tick itself counts when it sets the
-   * high, a session-end exit's last tick was already counted when
-   * it arrived). Same maxProfit the ladder giveback take-profit
+   * high). Same maxProfit the ladder giveback take-profit
    * tracks, so takeProfitGiveback exits always have
    * maxProfit >= 200.
    * A組： always 0.
@@ -353,7 +423,7 @@ function emptyReasonStats(): DashedCrossReasonStats {
 
 /** Fully JSON-serializable simulator + statistics state (checkpoint). */
 export interface DashedCrossState {
-  version: 20;
+  version: 29;
   levelMode: DashedCrossLevelMode;
   /**
    * B組 initial-stop analysis variant; absent in checkpoints
@@ -381,14 +451,55 @@ export interface DashedCrossState {
    * completed daily closes (oldest first, a trading day's close
    * is its last tick price, appended when the next trading day's
    * first tick arrives), trendDay/trendDayLastPrice the forming
-   * trading day, cur5TrendGateOpen the gate verdict captured
-   * when the forming 5m bar started (judged on completed closes
-   * before that bar's trading day), and
-   * keyBarsRejectedTrendFilter counts otherwise-acceptable key
-   * bars (idle, cross after the last boundary, 前60K filter
-   * passed) rejected solely by the trend gate.
+   * trading day, and keyBarsRejectedTrendFilter counts
+   * MAXMA-cross entries rejected solely by the trend gate.
+   * cur5TrendGateOpen is legacy (always null now).
    */
   trendFilter?: DashedCrossTrendFilter;
+  /**
+   * B組 MAXMA entry timeframe; absent in checkpoints
+   * written before 2026-12-19 and in every production
+   * (baseline) state, which means "daily" (the production
+   * definition — the "60m" analysis variant never writes
+   * checkpoints or markers). closes60 is only tracked for
+   * the "60m" variant: the last up-to-20 completed non-empty
+   * 60m bar closes, oldest first (a bucket's close is its
+   * last tick price, appended when the next non-empty bucket's
+   * first tick arrives), so the entry threshold for a tick
+   * reads only closes before its own 60m bucket and stays
+   * fixed within the bucket.
+   */
+  maxMaGate?: DashedCrossMaxMaGate;
+  closes60?: number[];
+  /**
+   * B組 ladder-giveback start analysis variant; absent in
+   * checkpoints written before 2026-12-19 and in every
+   * production (baseline) state, which means "baseline"
+   * (arms at maximum >= 200 — the "early100"/"early150"
+   * analysis variants never write checkpoints or markers).
+   */
+  ladderVariant?: DashedCrossLadderVariant;
+  /**
+   * B組 breakeven-raise trigger analysis variant: tick profit
+   * (points) at which the stop rises to the entry price;
+   * absent means 100 (the production definition — analysis
+   * variants use 50 / 150 and never write checkpoints).
+   */
+  breakevenTrigger?: number;
+  /**
+   * B組 entry-buffer analysis variant: entry crosses up
+   * through MAXMA + this many points instead of MAXMA itself
+   * (previous tick <= MAXMA + buffer, this tick > MAXMA +
+   * buffer, against the same fixed daily MAXMA); absent
+   * means 0 (the production definition).
+   */
+  entryBufferPoints?: number;
+  /**
+   * B組 exit-rule analysis variant; absent means "baseline"
+   * (the production stop/breakeven/ladder exits — the
+   * "minMaOnly" analysis variant never writes checkpoints).
+   */
+  exitVariant?: DashedCrossExitVariant;
   trendCloses?: number[];
   trendDay?: string | null;
   trendDayLastPrice?: number | null;
@@ -406,28 +517,29 @@ export interface DashedCrossState {
   cur60OpenPrice: number | null;
   cur60LowPrice: number | null;
   lastPriceIn60: number | null;
-  /** Entry level in effect for the current 60m bucket. */
+  /** A組 entry level in effect for the current 60m bucket
+   * (previous completed 60m close; B組 entry no longer uses it). */
   entryLevel: number | null;
   /**
-   * Open / low / close (first / lowest / last tick price) of the
-   * previous completed 60m bar relative to the current bucket
-   * （前60K開/低/收盤價） and the low of the completed 60m bar
-   * before it （前前60K最低價）; null until that many non-empty
-   * 60m buckets have completed. B組 accepts a key-bar signal
-   * only when prev60ClosePrice < prevPrev60LowPrice and
-   * (prevPrev60LowPrice - prev60ClosePrice) exceeds the previous
-   * bar's lower-wick length
-   * min(prev60OpenPrice, prev60ClosePrice) - prev60LowPrice.
+   * Close (last tick price) of the previous completed 60m bar
+   * relative to the current bucket （前60K收盤價）; null until a
+   * non-empty 60m bucket has completed. Used by the "atrFloor"
+   * stop variant's TR; the B組 entry filter / average-price
+   * entry that also read it were removed 2026-12-19.
+   */
+  prev60ClosePrice: number | null;
+  /**
+   * Legacy 前60K開/低 and 前前60K低 tracking for the removed B組
+   * entry filter; kept in the checkpoint shape, no longer read.
    */
   prev60OpenPrice: number | null;
   prev60LowPrice: number | null;
-  prev60ClosePrice: number | null;
   prevPrev60LowPrice: number | null;
   cur5BucketS: number | null;
   /** Low / high / last price of the forming 5m bar. */
   cur5Low: number | null;
   cur5High: number | null;
-  /** Open (first tick price) of the forming 5m bar (B組 key bar: close > open). */
+  /** Open (first tick price) of the forming 5m bar. */
   cur5OpenPrice: number | null;
   cur5LastPrice: number | null;
   /** Last tick of the forming 5m bar. */
@@ -436,22 +548,13 @@ export interface DashedCrossState {
   cur5LastDayTickIdx: number | null;
   /** Entry level in effect during the forming 5m bar. */
   cur5Level: number | null;
-  /**
-   * 前60K開/低/收 and 前前60K低 relative to the forming 5m bar's
-   * own 60m bucket, captured when the bar starts (like cur5Level)
-   * so a key bar in the last 5m of a 60m bucket is judged against
-   * the bars before ITS bucket, not the revealing tick's.
-   */
+  /** Legacy per-bar 前60K captures for the removed B組 key-bar
+   * entry; kept in the checkpoint shape, no longer read. */
+  cur5Prev60ClosePrice: number | null;
   cur5Prev60OpenPrice: number | null;
   cur5Prev60LowPrice: number | null;
-  cur5Prev60ClosePrice: number | null;
   cur5PrevPrev60LowPrice: number | null;
-  /**
-   * ticksProcessed of the latest tick inside the forming 5m bar that
-   * crossed up through the level (B組 key-bar detection); null when
-   * no cross yet in this bar. Tracked regardless of position: entry
-   * additionally requires the cross to be after the last exit.
-   */
+  /** Legacy key-bar cross tick stamp; always null now. */
   cur5CrossTickNo: number | null;
   /**
    * Bottom-fractal （底分型） tracking over the continuous
@@ -497,21 +600,42 @@ export interface DashedCrossState {
   } | null;
   bottomFractalStops: Array<{ confirmBucketS: number; price: number }>;
   /**
-   * ticksProcessed of the most recent exit tick (B組 also signal
-   * cancellation ticks); a key bar's cross must be after it to arm
-   * the next signal. Null before any.
+   * Last up-to-32 completed 5m bars' lows, oldest first: the
+   * entry-bar-low initial-stop fallback for an out-of-order
+   * entry tick whose own bar already completed (a normal entry
+   * tick reads the forming bar's low directly).
    */
+  recentBarLows?: Array<{ bucketS: number; low: number }>;
+  /** ticksProcessed of the most recent exit tick; null before any. */
   lastBoundaryTickNo: number | null;
-  /** B組 pending signal awaiting the key-close cross; null otherwise. */
+  /** Legacy B組 pending signal; always null (entry is the direct
+   * daily-MAXMA tick cross, no signal is armed). */
   pending: DashedCrossPendingSignal | null;
-  /** B組 key-bar signals armed / cancelled before entry. */
+  /**
+   * B組 daily MAXMA entry threshold: dailyCloses holds the last
+   * up-to-20
+   * completed trading-day closes, oldest first (a trading
+   * day's close is its last tick price, appended when the
+   * next trading day's first tick arrives, so the previous
+   * trading day is included); MAXMA = max(MA5, MA10, MA20)
+   * over these closes is the fixed threshold for the current
+   * trading day; fewer than 20 means warm-up, no B entry.
+   * dailyDay / dailyDayLastPrice track the forming trading
+   * day. Tracked for every B組 run (baseline included),
+   * separately from the trend-filter variants' trendCloses.
+   */
+  dailyCloses: number[];
+  dailyDay: string | null;
+  dailyDayLastPrice: number | null;
+  /** Legacy counters from the removed key-bar / filter /
+   * average-price / pending-replacement entry (2026-12-19):
+   * always 0, kept so summaries and checkpoints keep their shape. */
   signalsArmed: number;
   signalsCancelled: number;
-  /**
-   * B組 otherwise-acceptable key bars (idle, cross after the last
-   * boundary) rejected solely by the 前60K收盤 < 前前60K最低且
-   * 距離 > 前60K下影線 filter (or no 前前60K yet).
-   */
+  entryCrossBlockedMaxMa?: number;
+  signalsReplaced?: number;
+  avgEntrySignalsArmed?: number;
+  avgPriceEntries?: number;
   keyBarsRejectedPrev60Filter: number;
   /** Last up-to-20 completed 5m closes, oldest first. */
   closes5: number[];
@@ -526,9 +650,9 @@ export interface DashedCrossState {
    * stop) over all entries: sum / min / max, plus how many
    * entries had the initial stop at or above the entry price
    * (distance <= 0; only equality is possible now), how many
-   * fell back to the key bar low because no bottom fractal had
+   * fell back to the entry bar low because no bottom fractal had
    * confirmed before the entry bar yet, and how many used the
-   * key bar low because the most recent bottom fractal low was
+   * entry bar low because the most recent bottom fractal low was
    * strictly above the entry price.
    */
   initialStopDistanceSum: number;
@@ -571,37 +695,82 @@ export interface DashedCrossState {
    * with per-day checkpoints instead of a warm-up reset.
    */
   lastCertifiedFlatTickNo: number | null;
-  /**
-   * B組 session-segment tracking for the session-end forced close:
-   * ordinal of the latest segment seen (epochDay*3 + 0 night /
-   * 1 day-before-13:30 / 2 day-13:30-tail) and that segment's last
-   * tick in file row order. A tick from a later segment proves the
-   * previous segment ended; out-of-order ticks from an earlier
-   * segment never move this backwards.
-   */
-  lastSegmentOrdinal: number | null;
-  lastSegmentTick: {
-    ts: number;
-    day: string;
-    price: number;
-    bucketS5: number;
-    bucketS60: number;
-    dayTickIdx: number | null;
-    tickNo: number;
-    /** 0 = night, 1 = day before 13:30, 2 = day 13:30-13:45 tail. */
-    segment: number;
-  } | null;
+}
+
+/**
+ * B組 ladder giveback retained percentage for a maximum tick
+ * profit. Baseline: 0 below +200 (not armed); >= 200 keeps
+ * 25%, every further +100 of maximum adds 5 points (>= 300:
+ * 30%, >= 400: 35%, >= 500: 40%, >= 600: 45%, ...), capped
+ * at 95% (reached at maximum >= 1600, and held above it).
+ * Analysis variants shift the whole ladder earlier:
+ * "early100" arms at >= 100 (25%, >= 200: 30%, >= 300: 35%,
+ * cap 95% from >= 1500), "early150" at >= 150 (25%,
+ * >= 250: 30%, cap 95% from >= 1550).
+ */
+export function bGivebackRetainPct(
+  maxProfit: number,
+  ladderVariant: DashedCrossLadderVariant = "baseline",
+): number {
+  const start =
+    ladderVariant === "early100"
+      ? 100
+      : ladderVariant === "early150"
+        ? 150
+        : 200;
+  if (maxProfit < start) return 0;
+  return Math.min(95, 25 + 5 * Math.floor((maxProfit - start) / 100));
+}
+
+/**
+ * Test-only B組 exit/entry analysis options for
+ * createDashedCrossState; every default equals the current
+ * production B definition, so omitting them (every
+ * chart/marker/ledger run) is exactly the baseline.
+ */
+export interface DashedCrossAnalysisOptions {
+  ladderVariant?: DashedCrossLadderVariant;
+  /** Breakeven-raise trigger in tick-profit points (default 100). */
+  breakevenTrigger?: number;
+  /** Entry crosses MAXMA + this many points (default 0). */
+  entryBufferPoints?: number;
+  exitVariant?: DashedCrossExitVariant;
 }
 
 export function createDashedCrossState(
   levelMode: DashedCrossLevelMode = "prev60Close",
   stopVariant: DashedCrossStopVariant = "baseline",
   trendFilter: DashedCrossTrendFilter = "none",
+  maxMaGate: DashedCrossMaxMaGate = "daily",
+  analysis: DashedCrossAnalysisOptions = {},
 ): DashedCrossState {
   return {
-    version: 20,
+    version: 29,
     levelMode,
     stopVariant,
+    // Only the "60m" analysis variant carries these fields, so
+    // a baseline state (and every production checkpoint) keeps
+    // exactly its previous shape; absent means "daily".
+    ...(maxMaGate === "60m" ? { maxMaGate, closes60: [] } : {}),
+    // Same for the exit/entry analysis options: only a
+    // non-default value is carried, so a baseline state keeps
+    // exactly its previous shape; absent means the current
+    // production definition (ladder arms at +200, breakeven
+    // raise at +100, entry crosses MAXMA itself, baseline
+    // stop/breakeven/ladder exits).
+    ...(analysis.ladderVariant && analysis.ladderVariant !== "baseline"
+      ? { ladderVariant: analysis.ladderVariant }
+      : {}),
+    ...(analysis.breakevenTrigger !== undefined &&
+    analysis.breakevenTrigger !== 100
+      ? { breakevenTrigger: analysis.breakevenTrigger }
+      : {}),
+    ...(analysis.entryBufferPoints
+      ? { entryBufferPoints: analysis.entryBufferPoints }
+      : {}),
+    ...(analysis.exitVariant && analysis.exitVariant !== "baseline"
+      ? { exitVariant: analysis.exitVariant }
+      : {}),
     atr60: null,
     atr60TrCount: 0,
     atr60TrSum: 0,
@@ -622,9 +791,9 @@ export function createDashedCrossState(
     cur60LowPrice: null,
     lastPriceIn60: null,
     entryLevel: null,
+    prev60ClosePrice: null,
     prev60OpenPrice: null,
     prev60LowPrice: null,
-    prev60ClosePrice: null,
     prevPrev60LowPrice: null,
     cur5BucketS: null,
     cur5Low: null,
@@ -635,9 +804,9 @@ export function createDashedCrossState(
     cur5LastDay: null,
     cur5LastDayTickIdx: null,
     cur5Level: null,
+    cur5Prev60ClosePrice: null,
     cur5Prev60OpenPrice: null,
     cur5Prev60LowPrice: null,
-    cur5Prev60ClosePrice: null,
     cur5PrevPrev60LowPrice: null,
     cur5CrossTickNo: null,
     bottomCandidate: null,
@@ -646,10 +815,18 @@ export function createDashedCrossState(
     suffixMaxHighs: [],
     lastMergedBottom: null,
     bottomFractalStops: [],
+    recentBarLows: [],
     lastBoundaryTickNo: null,
     pending: null,
+    dailyCloses: [],
+    dailyDay: null,
+    dailyDayLastPrice: null,
     signalsArmed: 0,
     signalsCancelled: 0,
+    entryCrossBlockedMaxMa: 0,
+    signalsReplaced: 0,
+    avgEntrySignalsArmed: 0,
+    avgPriceEntries: 0,
     keyBarsRejectedPrev60Filter: 0,
     closes5: [],
     bars5Completed: 0,
@@ -692,8 +869,6 @@ export function createDashedCrossState(
     lastTickPrice: null,
     lastExit: null,
     lastCertifiedFlatTickNo: null,
-    lastSegmentOrdinal: null,
-    lastSegmentTick: null,
   };
 }
 
@@ -716,6 +891,7 @@ function recordExit(
     stopPrice: open.stopPrice,
     levelAtEntry: open.levelAtEntry,
     keyClosePrice: open.keyClosePrice,
+    entryAvgPrice: open.entryAvgPrice ?? null,
     entryBucketS: open.entryBucketS,
     exitTs: tick.ts,
     exitDay: tick.day,
@@ -783,56 +959,81 @@ function minMa(closes: number[]): number | null {
   return Math.min(sum5 / 5, sum10 / 10, sum20 / 20);
 }
 
-const SESSION_MINUTES_PER_DAY = 1140;
-const NIGHT_MINUTES = 840; // night 15:00-05:00 offsets 0..839
-const DAY_FORCE_CLOSE_OFFSET = 1125; // 13:30 (day offsets 840..1139)
-
 /**
- * Session segment of a tick from its bucket key: 0 = night session
- * (15:00-05:00), 1 = day session before 13:30, 2 = day-session
- * tail 13:30-13:45 (B組 forced close at 13:30, no new B signals
- * or entries in the tail). 13:30 is a 5m bucket boundary, so the
- * bucket alone decides before/after 13:30 exactly.
+ * B組 entry cross: previous tick at/below MAXMA + buffer and
+ * this tick strictly above it, both against the same fixed
+ * MAXMA = max(MA5, MA10, MA20) over the last 20 completed
+ * closes (buffer 0 = baseline). Baseline feeds the completed
+ * trading-day closes before the tick's trading day (previous
+ * trading day included, fixed within the day); the "60m"
+ * analysis variant feeds the completed 60m bar closes before
+ * the tick's 60m bucket (fixed within the bucket) and
+ * crosses that MAXMA instead. Integer arithmetic (closes
+ * and tick prices are integer points), so equality with any
+ * MA is not above, exactly. Fewer than 20 completed closes
+ * (warm-up) means no cross can form; a non-rising tick can
+ * never cross up. The MA sums are computed once for both
+ * ticks.
  */
-function segmentOfTick(tick: DashedCrossTick): { ordinal: number; segment: number } {
-  const epochDay = Math.floor(tick.bucketS5 / SESSION_MINUTES_PER_DAY);
-  const offset = tick.bucketS5 - epochDay * SESSION_MINUTES_PER_DAY;
-  const segment = offset < NIGHT_MINUTES ? 0 : offset < DAY_FORCE_CLOSE_OFFSET ? 1 : 2;
-  return { ordinal: epochDay * 3 + segment, segment };
+function crossUpMaxMa(
+  closes: number[],
+  prevPrice: number,
+  price: number,
+  buffer: number,
+): boolean {
+  if (price <= prevPrice || closes.length < 20) return false;
+  let sum5 = 0;
+  let sum10 = 0;
+  let sum20 = 0;
+  for (let i = 0; i < 20; i++) {
+    const c = closes[closes.length - 1 - i] ?? 0;
+    sum20 += c;
+    if (i < 10) sum10 += c;
+    if (i < 5) sum5 += c;
+  }
+  const prev = prevPrice - buffer;
+  const prevAbove =
+    prev * 5 > sum5 && prev * 10 > sum10 && prev * 20 > sum20;
+  if (prevAbove) return false;
+  const cur = price - buffer;
+  return cur * 5 > sum5 && cur * 10 > sum10 && cur * 20 > sum20;
 }
 
 /**
- * Force-close a B組 position still open at the end of the latest
- * segment seen, stamped on that segment's last tick (night 05:00 /
- * day 13:30-before-last-tick; a position somehow open in the
- * 13:30 tail closes at the tail's last tick as daySessionEnd).
- * Called by applyDashedCrossTick when a later segment's first tick
- * arrives, and directly by the caller at the end of a trading day
- * so the final day's position does not stay open in the summary.
- * Returns "exit" when a trade closed, else null. A組 never
- * force-closes.
+ * "minMaOnly" exit variant only: is `price` strictly below
+ * MINMA = min(MA5, MA10, MA20) over the last 20 completed
+ * trading-day closes before the tick's trading day (fixed
+ * within the day)? Integer arithmetic, so a tick exactly at
+ * any MA is not below, exactly. Fewer than 20 completed
+ * closes (warm-up) is never below.
  */
-export function flushDashedCrossSessionEnd(
-  s: DashedCrossState,
-): "exit" | null {
-  if (s.levelMode !== "prev60WickTop" || !s.open || !s.lastSegmentTick) {
-    return null;
+function belowMinMa(closes: number[], price: number): boolean {
+  if (closes.length < 20) return false;
+  let sum5 = 0;
+  let sum10 = 0;
+  let sum20 = 0;
+  for (let i = 0; i < 20; i++) {
+    const c = closes[closes.length - 1 - i] ?? 0;
+    sum20 += c;
+    if (i < 10) sum10 += c;
+    if (i < 5) sum5 += c;
   }
-  const last = s.lastSegmentTick;
-  recordExit(
-    s,
-    {
-      ts: last.ts,
-      day: last.day,
-      price: last.price,
-      bucketS5: last.bucketS5,
-      bucketS60: last.bucketS60,
-      dayTickIdx: last.dayTickIdx,
-    },
-    last.segment === 0 ? "nightSessionEnd" : "daySessionEnd",
-    last.tickNo,
-  );
-  return "exit";
+  return price * 5 < sum5 && price * 10 < sum10 && price * 20 < sum20;
+}
+
+/** MAXMA value over the last 20 completed closes (null in warm-up). */
+function maxMaValue(closes: number[]): number | null {
+  if (closes.length < 20) return null;
+  let sum5 = 0;
+  let sum10 = 0;
+  let sum20 = 0;
+  for (let i = 0; i < 20; i++) {
+    const c = closes[closes.length - 1 - i] ?? 0;
+    sum20 += c;
+    if (i < 10) sum10 += c;
+    if (i < 5) sum5 += c;
+  }
+  return Math.max(sum5 / 5, sum10 / 10, sum20 / 20);
 }
 
 /**
@@ -1010,9 +1211,34 @@ export function applyDashedCrossTick(
   // Trend-filter variants only: track completed daily closes from
   // the tick stream (a trading day's close is its last tick
   // price, appended when the next trading day's first tick
-  // arrives), so the gate for a key bar reads only closes before
-  // the key bar's trading day. Baseline ("none" / absent in old
+  // arrives), so the gate for an entry tick reads only closes
+  // before its trading day. Baseline ("none" / absent in old
   // checkpoints) tracks nothing and never gates.
+  // B組 daily MAXMA entry: track completed trading-day closes
+  // from the tick stream (a trading day's close is its last
+  // tick price, appended when the next trading day's first
+  // tick arrives), so the entry threshold for a tick reads
+  // only closes before its trading day — previous trading
+  // day included — and stays fixed within the day. Runs for
+  // every B組 variant, baseline included, before the tick is
+  // judged for entry below.
+  if (isB) {
+    s.dailyCloses ??= [];
+    if (s.dailyDay == null) {
+      s.dailyDay = tick.day;
+    } else if (tick.day > s.dailyDay) {
+      if (s.dailyDayLastPrice != null) {
+        s.dailyCloses.push(s.dailyDayLastPrice);
+        if (s.dailyCloses.length > 20) {
+          s.dailyCloses.splice(0, s.dailyCloses.length - 20);
+        }
+      }
+      s.dailyDay = tick.day;
+    }
+    if (tick.day === s.dailyDay) {
+      s.dailyDayLastPrice = tick.price;
+    }
+  }
   const trendFilter = s.trendFilter ?? "none";
   const trendActive = isB && trendFilter !== "none";
   if (trendActive) {
@@ -1033,23 +1259,6 @@ export function applyDashedCrossTick(
     }
   }
 
-  // B組 session-end forced close: a tick from a later segment
-  // proves the previous segment ended (night 05:00 / day 13:30).
-  // Close any open position at the previous segment's last tick
-  // before this tick is judged for anything else, so a key bar
-  // finalised by this tick whose cross was inside the old segment
-  // (cross tick <= exit boundary) cannot arm a signal, and this
-  // tick itself can never both exit and enter.
-  const seg = segmentOfTick(tick);
-  if (
-    isB &&
-    s.lastSegmentOrdinal !== null &&
-    seg.ordinal > s.lastSegmentOrdinal &&
-    flushDashedCrossSessionEnd(s) === "exit"
-  ) {
-    exited = true;
-  }
-
   // 5m bucket rollover finalizes the previous bar's close (its last
   // tick price) before this tick is judged.
   let newBar5 = false;
@@ -1065,13 +1274,6 @@ export function applyDashedCrossTick(
     const prevBucketS = s.cur5BucketS;
     const prevLow = s.cur5Low ?? close;
     const prevHigh = s.cur5High ?? close;
-    const prevOpen = s.cur5OpenPrice;
-    const prevLevel = s.cur5Level;
-    const keyPrev60OpenPrice = s.cur5Prev60OpenPrice;
-    const keyPrev60LowPrice = s.cur5Prev60LowPrice;
-    const keyPrev60ClosePrice = s.cur5Prev60ClosePrice;
-    const keyPrevPrev60LowPrice = s.cur5PrevPrev60LowPrice;
-    const prevCrossTickNo = s.cur5CrossTickNo;
     s.closes5.push(close);
     if (s.closes5.length > 20) s.closes5.splice(0, s.closes5.length - 20);
     // Bottom fractal （底分型） on the completed bar, before this
@@ -1080,14 +1282,17 @@ export function applyDashedCrossTick(
     // (its confirming bucket is strictly before the entry
     // bucket). Uses the bar ordinal before the increment below.
     applyCompletedBarBottomFractal(s, prevBucketS, prevHigh, prevLow);
+    s.recentBarLows ??= [];
+    s.recentBarLows.push({ bucketS: prevBucketS, low: prevLow });
+    if (s.recentBarLows.length > 32) {
+      s.recentBarLows.splice(0, s.recentBarLows.length - 32);
+    }
     s.bars5Completed++;
     if (isB) {
       // "closeConfirm" stop variant: the bar just completed
       // closing <= the current stop price confirms the stop exit,
       // which fills at this revealing tick in the open-position
-      // handling below (a session-end flush above has already
-      // closed the position as session-end when this tick starts
-      // a later segment).
+      // handling below.
       if (
         s.stopVariant === "closeConfirm" &&
         s.open &&
@@ -1095,70 +1300,9 @@ export function applyDashedCrossTick(
       ) {
         s.open.stopCloseConfirmed = true;
       }
-      // Key bar （關鍵K): crossed up through the wick top inside the
-      // bar, closed above it, and closed above its own open.
-      // Confirmation only arms a pending signal (below, this
-      // revealing tick is the next bar's first tick and is already
-      // judged for entry/cancellation); entry waits for a tick
-      // crossing up through the key close. Since 2026-12-18 the
-      // signal is additionally accepted only when 前60K收盤價 <
-      // 前前60K最低價 and the distance （前前60K最低價 −
-      // 前60K收盤價） exceeds the 前60K lower-wick length
-      // min（前60K開，收）− 前60K低 (both 60m bars relative to
-      // the key bar's own bucket, captured when the bar started).
-      if (
-        prevLevel !== null &&
-        prevCrossTickNo !== null &&
-        close > prevLevel &&
-        prevOpen !== null &&
-        close > prevOpen
-      ) {
-        if (
-          !s.open &&
-          !s.pending &&
-          seg.segment !== 2 &&
-          // A key bar inside the 13:30 tail never arms, even when
-          // its revealing tick is already the next night session.
-          ((prevBucketS % SESSION_MINUTES_PER_DAY) + SESSION_MINUTES_PER_DAY) %
-            SESSION_MINUTES_PER_DAY <
-            DAY_FORCE_CLOSE_OFFSET &&
-          (s.lastBoundaryTickNo === null ||
-            prevCrossTickNo > s.lastBoundaryTickNo)
-        ) {
-          if (
-            keyPrev60OpenPrice !== null &&
-            keyPrev60LowPrice !== null &&
-            keyPrev60ClosePrice !== null &&
-            keyPrevPrev60LowPrice !== null &&
-            keyPrev60ClosePrice < keyPrevPrev60LowPrice &&
-            keyPrevPrev60LowPrice - keyPrev60ClosePrice >
-              Math.min(keyPrev60OpenPrice, keyPrev60ClosePrice) -
-                keyPrev60LowPrice
-          ) {
-            // Trend-filter variants: the signal is accepted only
-            // when the gate captured at the key bar's start (from
-            // completed daily closes before the key bar's trading
-            // day) is open. A rejected key bar arms nothing; the
-            // next signal needs a later key bar, exactly as after
-            // a 前60K-filter rejection.
-            if (trendActive && s.cur5TrendGateOpen !== true) {
-              s.keyBarsRejectedTrendFilter =
-                (s.keyBarsRejectedTrendFilter ?? 0) + 1;
-            } else {
-              s.pending = {
-                keyClosePrice: close,
-                stopPrice: prevLow,
-                level: prevLevel,
-                keyBucketS: prevBucketS,
-                armedTickNo: s.ticksProcessed,
-              };
-              s.signalsArmed++;
-            }
-          } else {
-            s.keyBarsRejectedPrev60Filter++;
-          }
-        }
-      }
+      // No key bar / pending signal any more (removed
+      // 2026-12-19): B entry is only the tick cross up through
+      // the daily MAXMA, judged below on every flat tick.
     } else {
       // A組： a close below MIN exits at this tick — the next tick
       // after the bar end. The close event precedes the revealing
@@ -1179,9 +1323,9 @@ export function applyDashedCrossTick(
     s.cur5OpenPrice = tick.price;
     s.cur5CrossTickNo = null;
     s.cur5Level = null;
+    s.cur5Prev60ClosePrice = null;
     s.cur5Prev60OpenPrice = null;
     s.cur5Prev60LowPrice = null;
-    s.cur5Prev60ClosePrice = null;
     s.cur5PrevPrev60LowPrice = null;
     s.cur5TrendGateOpen = null;
   } else if (tick.bucketS5 < s.cur5BucketS) {
@@ -1204,11 +1348,10 @@ export function applyDashedCrossTick(
     s.cur5LastDayTickIdx = tick.dayTickIdx ?? null;
   }
 
-  // 60m bucket rollover: the entry level for the new bucket comes
-  // from the previous completed 60m bar — its close (last tick
-  // price), or its lower-wick top min(open, close) in B組 mode.
+  // 60m bucket rollover: A組's entry level for the new bucket is
+  // the previous completed 60m bar's close (last tick price).
   // Empty buckets in between are skipped, matching the chart's
-  // adjacent previous bars_60m row.
+  // adjacent previous bars_60m row. B組 entry reads no 60m level.
   if (s.cur60BucketS === null) {
     s.cur60BucketS = tick.bucketS60;
     s.cur60OpenPrice = tick.price;
@@ -1240,14 +1383,28 @@ export function applyDashedCrossTick(
         s.atr60 = (s.atr60 * 13 + tr) / 14;
       }
     }
+    // "60m" MAXMA variant only: the bucket just completed
+    // joins the completed 60m closes (its close = last tick
+    // price), so the new bucket's entry threshold reads only
+    // closes before it and stays fixed within it. Empty
+    // buckets never reach here (no ticks, no rollover), so
+    // they are skipped like the entry level's adjacent bars.
+    if (isB && s.maxMaGate === "60m" && s.lastPriceIn60 !== null) {
+      s.closes60 ??= [];
+      s.closes60.push(s.lastPriceIn60);
+      if (s.closes60.length > 20) {
+        s.closes60.splice(0, s.closes60.length - 20);
+      }
+    }
+    // The bucket just completed becomes the 前60K (open/low/
+    // close tracked for the atrFloor variant and legacy shape);
+    // A組's entry level is its close. B組 entry no longer reads
+    // any 60m level (daily-MAXMA cross only).
     s.prevPrev60LowPrice = s.prev60LowPrice;
     s.prev60OpenPrice = s.cur60OpenPrice;
     s.prev60LowPrice = s.cur60LowPrice;
     s.prev60ClosePrice = s.lastPriceIn60;
-    s.entryLevel =
-      isB && s.cur60OpenPrice !== null && s.lastPriceIn60 !== null
-        ? Math.min(s.cur60OpenPrice, s.lastPriceIn60)
-        : s.lastPriceIn60;
+    s.entryLevel = s.lastPriceIn60;
     s.cur60BucketS = tick.bucketS60;
     s.cur60OpenPrice = tick.price;
     s.cur60LowPrice = tick.price;
@@ -1270,44 +1427,40 @@ export function applyDashedCrossTick(
   // the new bar); unchanged inside the bar.
   if (newBar5) {
     s.cur5Level = s.entryLevel;
+    s.cur5Prev60ClosePrice = s.prev60ClosePrice;
     s.cur5Prev60OpenPrice = s.prev60OpenPrice;
     s.cur5Prev60LowPrice = s.prev60LowPrice;
-    s.cur5Prev60ClosePrice = s.prev60ClosePrice;
     s.cur5PrevPrev60LowPrice = s.prevPrev60LowPrice;
-    // Trend gate for this bar's trading day, from completed
-    // daily closes before it (trendCloses excludes the forming
-    // day, whose close is not known yet).
-    s.cur5TrendGateOpen = trendActive
-      ? trendGateOpen(s.trendCloses ?? [], trendFilter)
-      : null;
+    s.cur5TrendGateOpen = null; // legacy field, no longer read
   }
 
   let result: "entry" | "exit" | null = exited ? "exit" : null;
 
   if (isB) {
-    // Key-bar cross tracking for the forming bar, regardless of
-    // position (arming a signal additionally requires the cross to
-    // be after the last exit/cancellation). Out-of-order ticks
-    // belong to an earlier bar and never mark this one.
-    const crossUpLevel =
-      tick.bucketS5 === s.cur5BucketS &&
-      s.entryLevel !== null &&
-      s.prevPrice !== null &&
-      s.prevPrice <= s.entryLevel &&
-      tick.price > s.entryLevel;
-    if (crossUpLevel) {
-      s.cur5CrossTickNo = s.ticksProcessed;
-    }
     if (s.open) {
       // Track maximum tick profit; the ladder giveback exits
       // once it reaches +200 and a tick's profit shrinks to <=
-      // the retained fraction for the maximum's tier (>= 600:
-      // 90%, >= 400: 70%, >= 200: 50%; integer arithmetic:
-      // profit * 10 <= maxProfit * retainTenths). The entry tick
+      // the retained percentage for the maximum's tier (>= 200:
+      // 25%, +5 points per further +100, capped at 95% from
+      // >= 1600; integer arithmetic:
+      // profit * 100 <= maxProfit * retainPct). The entry tick
       // itself never exits (one tick never both enters and exits;
       // profit there is 0 and maxProfit starts at 0).
       const profit = tick.price - s.open.entryPrice;
       if (profit > s.open.maxProfit) s.open.maxProfit = profit;
+      if (s.exitVariant === "minMaOnly") {
+        // Analysis variant: the only exit is a holding tick
+        // strictly below today's daily MINMA (min of MA5/10/20
+        // over the completed trading-day closes before today,
+        // fixed within the day; state-triggered — a gap below
+        // MINMA or a new day's MINMA jumping above the price
+        // exits on the first such tick, exactly at MINMA
+        // holds). No initial stop / breakeven raise / ladder.
+        if (belowMinMa(s.dailyCloses ?? [], tick.price)) {
+          recordExit(s, tick, "stop");
+          result = "exit";
+        }
+      } else
       // "closeConfirm" stop variant: a completed 5m close <= the
       // stop price already confirmed the exit; this tick (the
       // next bar's first) fills it whatever its price, ahead of
@@ -1316,18 +1469,24 @@ export function applyDashedCrossTick(
         recordExit(s, tick, "stop");
         result = "exit";
       } else {
-      // Stop raise (breakeven): profit reaching +100 lifts the
-      // initial stop to the entry price itself (exactly +100
-      // raises, when the entry price is higher than the initial
-      // stop; an initial stop already at entry is unchanged).
-      // The raising tick itself
-      // is far above the stop. The ladder giveback take-profit
-      // arms only at max profit +200 with its level >= entry +
-      // 100, above the breakeven stop, so once +200 is reached
-      // the giveback exits first; breakeven stop exits happen
-      // when the max profit stayed in [+100, +200) and price
-      // falls back to the entry price.
-      if (profit >= 100 && s.open.stopPrice < s.open.entryPrice) {
+      // Stop raise (breakeven): profit reaching +100 (analysis
+      // variants: +50 / +150) lifts the initial stop to the
+      // entry price itself (exactly at the trigger raises,
+      // when the entry price is higher than the initial stop;
+      // an initial stop already at entry is unchanged). The
+      // raising tick itself is far above the stop. The ladder
+      // giveback take-profit arms at max profit +200 (analysis
+      // variants: +100 / +150) with its level >= entry + 50
+      // (early100: >= entry + 25, armed by the same +100 tick
+      // that raises the breakeven stop), above the breakeven
+      // stop, so once armed the giveback exits first;
+      // breakeven stop exits happen when the max profit
+      // reached the raise trigger but not the ladder start
+      // and price falls back to the entry price.
+      if (
+        profit >= (s.breakevenTrigger ?? 100) &&
+        s.open.stopPrice < s.open.entryPrice
+      ) {
         s.open.stopPrice = s.open.entryPrice;
         s.stopRaises++;
       }
@@ -1336,27 +1495,24 @@ export function applyDashedCrossTick(
       // (handled above on the revealing tick).
       const stopHit =
         s.stopVariant !== "closeConfirm" && tick.price <= s.open.stopPrice;
-      // Retained fraction by the current maximum's tier, in
-      // tenths; 0 = giveback not armed yet (maximum < +200).
-      const retainTenths =
-        s.open.maxProfit >= 600
-          ? 9
-          : s.open.maxProfit >= 400
-            ? 7
-            : s.open.maxProfit >= 200
-              ? 5
-              : 0;
+      // Retained percentage by the current maximum's tier;
+      // 0 = giveback not armed yet (maximum below the ladder
+      // start: +200 baseline, +100/+150 analysis variants).
+      const retainPct = bGivebackRetainPct(
+        s.open.maxProfit,
+        s.ladderVariant ?? "baseline",
+      );
       const givebackHit =
-        retainTenths > 0 && profit * 10 <= s.open.maxProfit * retainTenths;
+        retainPct > 0 && profit * 100 <= s.open.maxProfit * retainPct;
       if (stopHit || givebackHit) {
         // Whichever level is higher is crossed first on the way
         // down and names the exit: the giveback level (entry +
-        // retained fraction of max profit >= entry + 100 once
+        // retained percentage of max profit >= entry + 50 once
         // armed) vs the stop (initial stop at/below entry, the
         // entry price after the +100 breakeven raise when that
         // raised it). Ties name the stop.
         const givebackLevel =
-          s.open.entryPrice + (s.open.maxProfit * retainTenths) / 10;
+          s.open.entryPrice + (s.open.maxProfit * retainPct) / 100;
         const reason =
           givebackHit && (!stopHit || givebackLevel > s.open.stopPrice)
             ? "takeProfitGiveback"
@@ -1365,34 +1521,59 @@ export function applyDashedCrossTick(
         result = "exit";
       }
       }
-    } else if (s.pending) {
-      if (tick.price <= s.pending.stopPrice) {
-        // Signal cancelled before entry; the next signal needs a
-        // key-bar cross after this tick.
-        s.pending = null;
-        s.signalsCancelled++;
-        s.lastBoundaryTickNo = s.ticksProcessed;
-      } else if (
-        seg.segment !== 2 &&
+    } else {
+      // Entry (redefined 2026-12-19, 只用 tick 上穿日K MAXMA
+      // 進場）: while flat, a tick crossing up through the daily
+      // MAXMA buys at that tick — previous tick <= MAXMA and
+      // this tick > MAXMA, both against the MAXMA in effect
+      // for this tick's trading day (max of MA5/MA10/MA20 over
+      // the last completed trading-day closes before today,
+      // previous trading day included, fixed within the day;
+      // warm-up < 20 completed trading days means no entry).
+      // No key bar / filter / average price / pending signal:
+      // merely being above MAXMA never enters, and after an
+      // exit re-entry needs a fresh cross. The "60m" analysis
+      // variant crosses the MAXMA of the tick's own 60m bucket
+      // instead (completed 60m closes before the bucket, fixed
+      // within it, warm-up < 20 completed 60m bars blocks).
+      // Trend-filter variants: the cross enters only when the
+      // gate from completed daily closes before today is open;
+      // a blocked cross enters nothing (a later fresh cross on
+      // a gate-open day is needed).
+      const gateCloses =
+        s.maxMaGate === "60m" ? (s.closes60 ?? []) : (s.dailyCloses ?? []);
+      // Entry-buffer analysis variant: cross up through
+      // MAXMA + buffer instead of MAXMA itself (previous tick
+      // <= MAXMA + buffer, this tick > MAXMA + buffer, same
+      // fixed threshold; price - buffer > MAXMA is the exact
+      // integer form). Absent buffer = 0 = baseline.
+      const entryBuffer = s.entryBufferPoints ?? 0;
+      const entryCross =
         s.prevPrice !== null &&
-        s.prevPrice <= s.pending.keyClosePrice &&
-        tick.price > s.pending.keyClosePrice
-      ) {
-        // Entry tick: crossing up through the key close. The same
-        // tick never exits, even when the initial stop equals
-        // the entry price; the first later holding tick at/below
-        // it exits. The most recent confirmed bottom fractal
-        // must have confirmed strictly before the entry bucket —
-        // one confirming while the signal was pending counts,
-        // one confirming on/after the entry bar does not (it is
-        // not in the ring yet, and the bucket check also keeps
-        // an out-of-order entry tick from using a confirmation
-        // after its own bucket). Its low is the initial stop
-        // when at/below this entry tick's price (equality keeps
-        // the fractal low); when strictly above the entry price,
-        // use the key bar's full low instead and count it. With
-        // no confirmed bottom yet, also fall back to the key
-        // bar's full low, counted separately.
+        crossUpMaxMa(gateCloses, s.prevPrice, tick.price, entryBuffer);
+      if (entryCross && trendActive && !trendGateOpen(s.trendCloses ?? [], trendFilter)) {
+        s.keyBarsRejectedTrendFilter =
+          (s.keyBarsRejectedTrendFilter ?? 0) + 1;
+      } else if (entryCross) {
+        // Fill = this tick. The same tick never exits, even
+        // when the initial stop equals the entry price; the
+        // first later holding tick at/below it exits. The most
+        // recent confirmed bottom fractal must have confirmed
+        // strictly before the entry bucket — one confirming on
+        // the bar just completed counts, one confirming on/after
+        // the entry bar does not (it is not in the ring yet, and
+        // the bucket check also keeps an out-of-order entry tick
+        // from using a confirmation after its own bucket). Its
+        // low is the initial stop when at/below this entry
+        // tick's price (equality keeps the fractal low); when
+        // strictly above the entry price, use the entry 5m
+        // bar's own low formed up to and including the entry
+        // tick instead and count it. With no confirmed bottom
+        // yet, also fall back to the entry bar's formed low,
+        // counted separately. (An out-of-order entry tick whose
+        // bar already completed reads that bar's full low from
+        // recentBarLows; unknown bars fall back to the entry
+        // price itself.)
         let fractalLow: number | null = null;
         for (let i = s.bottomFractalStops.length - 1; i >= 0; i--) {
           const f = s.bottomFractalStops[i];
@@ -1401,12 +1582,24 @@ export function applyDashedCrossTick(
             break;
           }
         }
+        let entryBarLow = tick.price;
+        if (tick.bucketS5 === s.cur5BucketS && s.cur5Low !== null) {
+          entryBarLow = Math.min(s.cur5Low, tick.price);
+        } else {
+          for (let i = (s.recentBarLows?.length ?? 0) - 1; i >= 0; i--) {
+            const b = s.recentBarLows?.[i];
+            if (b && b.bucketS === tick.bucketS5) {
+              entryBarLow = Math.min(b.low, tick.price);
+              break;
+            }
+          }
+        }
         let initialStop: number;
         if (fractalLow === null) {
-          initialStop = s.pending.stopPrice;
+          initialStop = entryBarLow;
           s.initialStopFallbackEntries++;
         } else if (fractalLow > tick.price) {
-          initialStop = s.pending.stopPrice;
+          initialStop = entryBarLow;
           s.initialStopKeyLowAboveEntryEntries++;
         } else {
           initialStop = fractalLow;
@@ -1418,6 +1611,9 @@ export function applyDashedCrossTick(
         // stop. Floors only ever lower the stop (widen the
         // distance), never raise it above the baseline stop.
         switch (s.stopVariant) {
+          case "floor50":
+            initialStop = Math.min(initialStop, tick.price - 50);
+            break;
           case "floor60":
             initialStop = Math.min(initialStop, tick.price - 60);
             break;
@@ -1460,13 +1656,15 @@ export function applyDashedCrossTick(
           entryPrice: tick.price,
           stopPrice: initialStop,
           initialStopPrice: initialStop,
-          levelAtEntry: s.pending.level,
-          keyClosePrice: s.pending.keyClosePrice,
+          levelAtEntry:
+            (maxMaValue(gateCloses) ?? tick.price - entryBuffer) +
+            entryBuffer,
+          keyClosePrice: null,
+          entryAvgPrice: null,
           entryBucketS: tick.bucketS5,
           barsHeld: 0,
           maxProfit: 0,
         };
-        s.pending = null;
         s.entries++;
         if (s.bars5Completed < 20) s.entriesBeforeWarmup++;
         result = "entry";
@@ -1491,6 +1689,7 @@ export function applyDashedCrossTick(
       initialStopPrice: s.cur5Low ?? tick.price,
       levelAtEntry: s.entryLevel,
       keyClosePrice: null,
+      entryAvgPrice: null,
       entryBucketS: tick.bucketS5,
       barsHeld: 0,
       maxProfit: 0,
@@ -1500,19 +1699,6 @@ export function applyDashedCrossTick(
     result = "entry";
   }
 
-  if (s.lastSegmentOrdinal === null || seg.ordinal >= s.lastSegmentOrdinal) {
-    s.lastSegmentOrdinal = seg.ordinal;
-    s.lastSegmentTick = {
-      ts: tick.ts,
-      day: tick.day,
-      price: tick.price,
-      bucketS5: tick.bucketS5,
-      bucketS60: tick.bucketS60,
-      dayTickIdx: tick.dayTickIdx ?? null,
-      tickNo: s.ticksProcessed,
-      segment: seg.segment,
-    };
-  }
   s.prevPrice = tick.price;
   s.lastTickTs = tick.ts;
   s.lastTickDay = tick.day;
@@ -1538,12 +1724,20 @@ function summarizeBucket(b: DashedCrossBucketStats): DashedCrossSummaryBucket {
 export interface DashedCrossSummary {
   entries: number;
   entriesBeforeWarmup: number;
-  /** B組 key-bar signals armed / cancelled before entry (A組： 0). */
+  /** Legacy key-bar signal counter; always 0 now. */
   signalsArmed: number;
+  /** Legacy: pre-entry cancellation removed 2026-12-19, always 0. */
   signalsCancelled: number;
-  /** B組 key bars rejected solely by the 前60K收<前前60K低且距離>前60K下影線 filter. */
+  /** Legacy MAXMA-gate blocked-cross counter; always 0 now. */
+  entryCrossBlockedMaxMa: number;
+  /** Legacy pending-replacement counter; always 0 now. */
+  signalsReplaced: number;
+  /** Legacy average-price counters; always 0 now. */
+  avgEntrySignalsArmed: number;
+  avgPriceEntries: number;
+  /** Legacy entry-filter rejection counter; always 0 now. */
   keyBarsRejectedPrev60Filter: number;
-  /** B組 signal still pending at the end; null when idle/holding. */
+  /** Legacy pending signal; always null now. */
   pendingSignal: DashedCrossPendingSignal | null;
   /** B組 stop raises (profit +100 -> entry price, breakeven) / breakeven exits at the raised stop. */
   stopRaises: number;
@@ -1552,12 +1746,12 @@ export interface DashedCrossSummary {
   /**
    * B組 initial stop = most recent confirmed bottom fractal low
    * before the entry bar when at/below the entry price,
-   * otherwise the key bar low (also when none has confirmed
+   * otherwise the entry bar low (also when none has confirmed
    * yet): average distance (entry price - actual initial stop)
    * over entries, its min/max, how many entries had the initial
    * stop at/above the entry price (only equality possible), how
    * many used the no-fractal fallback, and how many used the
-   * key bar low because the fractal low was above entry. A組：
+   * entry bar low because the fractal low was above entry. A組：
    * null / 0.
    */
   avgInitialStopDistance: number | null;
@@ -1636,6 +1830,10 @@ export function summarizeDashedCross(s: DashedCrossState): DashedCrossSummary {
     entriesBeforeWarmup: s.entriesBeforeWarmup,
     signalsArmed: s.signalsArmed,
     signalsCancelled: s.signalsCancelled,
+    entryCrossBlockedMaxMa: s.entryCrossBlockedMaxMa ?? 0,
+    signalsReplaced: s.signalsReplaced ?? 0,
+    avgEntrySignalsArmed: s.avgEntrySignalsArmed ?? 0,
+    avgPriceEntries: s.avgPriceEntries ?? 0,
     keyBarsRejectedPrev60Filter: s.keyBarsRejectedPrev60Filter,
     pendingSignal: s.pending,
     stopRaises: s.stopRaises,

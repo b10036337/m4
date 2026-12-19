@@ -1,45 +1,43 @@
 # EXPORT — 還原說明
 
-匯出時間（UTC）：2026-12-18T23:23:00.266061+00:00
-來源 DB 快照：499,511,296 bytes，SHA256 `f6a4673536cb6633ddb8b2766abf2870528f024d02c70e159624928220c0b4ad`（快照本體未上傳）
+匯出時間（UTC）：2026-12-19T05:54:55.858802+00:00
+來源 DB 快照：508,682,240 bytes，SHA256 `32b317eabb4b1f88507b1522ac81c8c0673028020ce846a056a384729b92fe57`（快照本體未上傳，內容以 data/ 下 dump 形式保存）
 
-## 資料表筆數（來源 DB）
+## 資料表筆數
 
-- __drizzle_migrations: 30
-- b_trade_coverage: 3,911
-- b_trade_points: 6,017
-- bars_1d: 3,911
-- bars_1m: 3,086,896
-- bars_5m: 626,899
-- bars_60m: 52,312
-- catalog: 4,798
+- __drizzle_migrations: 39
+- b_trade_coverage: 3,912
+- b_trade_points: 2,523
+- bars_1d: 3,912
+- bars_1m: 3,088,033
+- bars_5m: 627,127
+- bars_60m: 52,331
+- catalog: 4,799
 - dashed_cross_checkpoint: 1
 - strategy_tick_checkpoint: 1
-- strategy_tick_trades: 1,472
-- tick_cache: 3,911
+- strategy_tick_trades: 1,473
+- tick_cache: 3,912
 - turtle_checkpoint: 0
 
-tick_cache：3,911 日（2011-01-03 ～ 2026-12-17），
-payload 合計 213,403,886 bytes。
-
-## 本 repo 包含的 dump
-
-__drizzle_migrations, b_trade_coverage, b_trade_points, bars_1d, bars_60m, catalog, dashed_cross_checkpoint, strategy_tick_checkpoint, strategy_tick_trades, tick_cache_meta, turtle_checkpoint（`data/<table>.sql.gz.b64`，tick_cache_meta 為 tick_cache 除 payload 外欄位）
+tick_cache：3,912 日（2011-01-03 ～ 2026-12-18），
+payload 合計 213,485,946 bytes，逐日存於 data/tick/。
 
 ## 還原步驟
 
 1. 建空 DB 並套 schema：`sqlite3 app.db < data/schema.sql`
-2. 還原各表：`base64 -d data/<table>.sql.gz.b64 | gunzip | sqlite3 app.db`
-3. tick_cache payload 與 bars_1m/bars_5m 尚未上傳（見 README「尚未上傳」）；
-   補齊後 tick 逐日檔為 `data/tick/YYYY-MM-DD.bin.b64`，base64 解碼即原 payload blob，
-   以 `data/tick-manifest.json` 的 SHA256 逐日驗證；bars_1m 為
-   `data/bars_1m.sql.gz.b64.part01..05` 依序串接後 base64 解碼。
+2. 還原各表（bars_1m 先串接 part）：
+   - 一般表：`base64 -d data/<table>.sql.gz.b64 | gunzip | sqlite3 app.db`
+   - bars_1m：`cat data/bars_1m.sql.gz.b64.part* | base64 -d | gunzip | sqlite3 app.db`
+3. tick_cache：先還原 meta（INSERT 不含 payload，payload 欄位 NOT NULL，
+   需先以空 blob 佔位或改用下方腳本逐日 INSERT），再逐日把
+   `data/tick/YYYY-MM-DD.bin.b64` base64 解碼寫回該日 payload。
+   建議用 Python sqlite3 讀 tick_cache_meta 的 INSERT 值與逐日檔案組裝，
+   寫入後以 data/tick-manifest.json 的 SHA256 逐日驗證。
 4. 程式碼在 `code/`，即 Space 原始碼目錄結構（client/、server/、drizzle/）。
 
 ## 未包含
 
-- tick_cache payload、bars_1m、bars_5m dump（通道大小限制，完整匯出包在本機 m4-export/）
 - `node_modules/`、建置輸出（.space-build、client/dist-cvm）、audits/ 截圖
 - `icon.webp`（二進位圖示，由 Space shell 管理）
-- app.db 原始二進位檔
+- app.db 原始二進位檔（內容已以 schema + dump + 逐日 tick 檔完整保存）
 - 任何金鑰、token、排程設定

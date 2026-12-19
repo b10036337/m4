@@ -51,13 +51,21 @@ export interface Toggles {
    */
   liveOhl60: boolean;
   /**
-   * B交易點 (5m only): entry/exit markers of the B variant (key bar
-   * crosses up through the previous 60m lower-wick top and closes
-   * above it, entry on a later tick crossing up through the key
-   * close), drawn at the actual fill tick price. Defaults on; hidden
-   * on every other timeframe.
+   * B交易點 (5m only): entry/exit markers of the B variant (entry
+   * only on a tick crossing up through the daily MAXMA), drawn at
+   * the actual fill tick price. Defaults on; hidden on every
+   * other timeframe.
    */
   bTrades: boolean;
+  /**
+   * 破前60K低+爆量 (5m only, display only — never feeds any
+   * strategy): a 5m bar whose low breaks strictly below the previous
+   * completed 60m bar's low while its volume ratio （本根量 / 前20根
+   * 5K平均量， current bar excluded from the average) is strictly
+   * above 2 gets a ▼破底爆量 marker under its low. Defaults off;
+   * hidden on every other timeframe.
+   */
+  breakPrevLowVol60: boolean;
   /** Kaufman ER20 efficiency-ratio sub-pane with the 0.2 threshold line. */
   er: boolean;
   /**
@@ -187,6 +195,67 @@ export function buildPrevHourSeries(bars: Bar[]): PrevHourSeries {
     }
   }
   return { closes, wicks };
+}
+
+/** 爆量門檻： volume ratio strictly above this marks 爆量. */
+export const BREAK_PREV_LOW_VOL_RATIO = 2;
+/** Volume-ratio baseline: average volume of this many previous 5m bars. */
+export const BREAK_PREV_LOW_VOL_PERIOD = 20;
+
+/** Per-5m-bar 破前60K低+爆量 readout/marker info, aligned with `bars`. */
+export interface BreakPrevLowVolInfo {
+  /** Previous completed 60m bar's low （前60K低）. */
+  prevLow: number;
+  /** 本根量 / 前20根5K平均量 (current bar excluded from the average). */
+  volumeRatio: number;
+  /** Low strictly below prevLow AND volumeRatio strictly above 2. */
+  marked: boolean;
+}
+
+/**
+ * 破前60K低+爆量 markers (5m only, display only): a 5m bar is marked
+ * when its low breaks strictly below the previous completed 60m
+ * bar's low （前60K低， from buildPrevHourSeries — the immediately
+ * preceding traded bucket, flat across the current bucket) AND its
+ * volume ratio — this bar's volume over the average volume of the
+ * 20 previous 5m bars, current bar excluded so a volume spike never
+ * dilutes its own baseline — is strictly above 2. Equality on either
+ * side does not mark. Null while warming up (fewer than 20 previous
+ * bars), when the previous 60m low is unknown (first / partial first
+ * bucket), or when the baseline average is 0. Only revealed bars are
+ * read: in backtest replay the forming bar's low only falls and its
+ * volume only grows against a fixed baseline, so a marker that
+ * appears intrabar never disappears and never uses future data.
+ */
+export function buildBreakPrevLowVolSeries(
+  bars: Bar[],
+): (BreakPrevLowVolInfo | null)[] {
+  const { wicks } = buildPrevHourSeries(bars);
+  const out: (BreakPrevLowVolInfo | null)[] = new Array(bars.length).fill(null);
+  // Sliding sum of the previous BREAK_PREV_LOW_VOL_PERIOD volumes:
+  // at index i it holds bars[i-20..i-1] once i >= 20.
+  let volSum = 0;
+  for (let i = 0; i < bars.length; i++) {
+    const bar = bars[i];
+    if (!bar) continue;
+    if (i >= BREAK_PREV_LOW_VOL_PERIOD) {
+      const wick = wicks[i];
+      const avg = volSum / BREAK_PREV_LOW_VOL_PERIOD;
+      if (wick && avg > 0) {
+        const volumeRatio = bar.v / avg;
+        out[i] = {
+          prevLow: wick.low,
+          volumeRatio,
+          marked: bar.l < wick.low && volumeRatio > BREAK_PREV_LOW_VOL_RATIO,
+        };
+      }
+    }
+    volSum += bar.v;
+    if (i >= BREAK_PREV_LOW_VOL_PERIOD) {
+      volSum -= bars[i - BREAK_PREV_LOW_VOL_PERIOD]?.v ?? 0;
+    }
+  }
+  return out;
 }
 
 /**
@@ -453,6 +522,12 @@ interface Props {
   markers?: TradeMarker[];
   /** B組交易點 fill markers (5m only, supplied while the toggle is on). */
   bMarkers?: BTradeMarker[];
+  /**
+   * 破前60K低+爆量 info per bar (see buildBreakPrevLowVolSeries),
+   * aligned with `bars`; only supplied on the 5m timeframe while the
+   * breakPrevLowVol60 toggle is on.
+   */
+  breakPrevLowVol?: (BreakPrevLowVolInfo | null)[];
   /** Selected B trade (`${entryDay}:${entryTickIdx}`) ringed on the
    * chart; set by clicking a marker or a明細表 row. */
   selectedBTradeKey?: string | null;
@@ -531,6 +606,12 @@ const COLORS = {
   liveOhlOpen: "#ffd60a",
   liveOhlHigh: "#ff3b30",
   liveOhlLow: "#2ecc71",
+  // 破前60K低+爆量 marker: orange ▼ + label under the bar's low, with a
+  // dark text outline so it reads over candle bodies and the cyan
+  // 前一60K下影線 band; distinct from the green 底 fractal text and the
+  // magenta/orange B fill triangles at their fill prices.
+  breakPrevLowVol: "#ff9800",
+  breakPrevLowVolOutline: "rgba(5,8,12,0.9)",
   // MAXMA/MINMA-1 sub-pane.
   maRatio: "#38bdf8",
   // (MAXMA/MINMA-1)*成交量/前一K成交量 sub-pane: orange, distinct
@@ -1599,6 +1680,60 @@ function drawChart(
         ctx.stroke();
       }
     }
+  }
+
+  // 破前60K低+爆量 (5m only, display only): orange ▼ + 破底爆量 under
+  // the marked bar's low (low strictly below the previous completed
+  // 60m low and volume ratio vs the previous 20 5m bars strictly
+  // above 2 — buildBreakPrevLowVolSeries). Steps further down when a
+  // bottom fractal / VuManChu Buy / strategy buy marker already sits
+  // under the same bar, and clamps inside the price pane when the
+  // marked low is the visible window's low so the label never clips
+  // into the volume area. Zoomed far out only the ▼ shows.
+  if (p.tf === "5m" && p.toggles.breakPrevLowVol60 && p.breakPrevLowVol) {
+    const occupiedBelow = new Set<number>();
+    if (p.toggles.fractal) {
+      for (const f of p.indicators.fractals) {
+        if (f.kind === "bottom") occupiedBelow.add(f.index);
+      }
+    }
+    if (p.toggles.vmc) {
+      for (const i of p.indicators.vmc.buys) occupiedBelow.add(i);
+    }
+    if (p.markers) {
+      const indexByS = new Map<number, number>();
+      for (let i = iStart; i <= iEnd; i++) {
+        const b = bars[i];
+        if (b) indexByS.set(b.s, i);
+      }
+      for (const marker of p.markers) {
+        if (marker.kind !== "buy") continue;
+        const i = indexByS.get(marker.bucketS);
+        if (i !== undefined) occupiedBelow.add(i);
+      }
+    }
+    ctx.font = "bold 10px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = COLORS.breakPrevLowVolOutline;
+    ctx.fillStyle = COLORS.breakPrevLowVol;
+    for (let i = iStart; i <= iEnd; i++) {
+      const info = p.breakPrevLowVol[i];
+      if (!info?.marked) continue;
+      const b = bars[i];
+      if (!b) continue;
+      const cx = x(i);
+      const dy = occupiedBelow.has(i) ? 18 : 0;
+      const ty = Math.min(y(b.l) + 16 + dy, mainH - (bw >= 6 ? 24 : 8));
+      ctx.strokeText("▼", cx, ty);
+      ctx.fillText("▼", cx, ty);
+      if (bw >= 6) {
+        ctx.strokeText("破底爆量", cx, ty + 12);
+        ctx.fillText("破底爆量", cx, ty + 12);
+      }
+    }
+    ctx.textAlign = "left";
+    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
   }
 
   // Last price line + right-axis price tags. On 5m the 前60K收盤

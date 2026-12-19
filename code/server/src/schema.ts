@@ -107,81 +107,74 @@ export const strategyTickCheckpoint = sqliteTable("strategy_tick_checkpoint", {
   updatedAt: integer("updated_at").notNull().default(0),
 });
 
-// B組交易點 (prev60WickTop key-bar variant, entry corrected
-// 2026-12-17, key bar also requires close > open, since
-// 2026-12-18 the signal is only accepted when the previous 60m
-// bar's close < the low of the 60m bar before it and the
-// distance （前前60K最低價 − 前60K收盤價） exceeds the previous
-// bar's lower-wick length min（前60K開，收）− 前60K低， relative
-// to the key bar's 60m bucket), take-profit
-// changed 2026-12-17 to profit giveback: a 5m key bar crosses up
-// through the previous completed 60m bar's lower-wick top
-// min(open, close) intraday, closes above it, and closes above its
-// own open; confirmation arms a pending signal, entry is the first
-// tick from the next bar on crossing up through the key bar's close
-// price (key_close_price), a tick at/below the key bar's full low
-// before entry cancels, stop initially the low of the most
-// recent confirmed bottom fractal （底分型， chart fractal
-// definition incl. overlap merge, on the continuous completed
-// 5m sequence) before the entry-trigger tick's bar when that
-// low is at/below the entry price (changed 2026-12-18,
-// replacing the previous 5m bar's low; changed 2026-12-19: a
-// fractal low strictly above the entry price uses the key
-// bar's full low instead, equality keeps the fractal low; key
-// bar low fallback when no bottom fractal has confirmed yet;
-// never above the entry price), raised to the entry price itself
-// (breakeven, changed
-// 2026-12-18 replacing the +300 raise to entry + 100) once a
-// holding tick's profit reaches +100 (tick >= entry price + 100,
-// when higher; never lowered),
-// take-profit = ladder giveback (changed 2026-12-18, replacing
-// the single +300 / shrink-to-70% rule): once the maximum tick
-// profit since entry (highest tick - entry price) reaches +200,
-// a tick whose profit shrinks to <= the retained fraction for
-// the maximum's tier exits (maximum >= 600 keeps 90%, >= 400
-// keeps 70%, >= 200 keeps 50%) — dashedcross.ts), simulated
-// tick by tick in
-// original file row order with the same download/parse pipeline as
-// the strategy precompute, for drawing entry/exit markers on the 5m
-// chart. Because an unknown pre-segment position can stay open
-// through any bounded warm-up under the giveback rule, trades are
-// computed by the full-history stream from the first trading day
-// forward (runDashedCrossBacktest writes coverage + trades per
-// day, chunked and resumable) and cached here; the chart only ever
-// queries the visible bucket range, and a range the stream has not
-// reached yet advances the stream instead of approximating from a
-// warm-up. A trade is identified by (entry_day, entry_tick_idx) —
-// the entry tick's index in its day's tick stream. Exit fields are
-// null while open and fill in when a later segment extends past
-// the exit. exit_reason: "stop" | "takeProfitGiveback" |
-// "daySessionEnd" | "nightSessionEnd" (session-end forced close,
-// 2026-12-18: still holding at night 05:00 / day 13:30 exits at
-// that session's last tick, day = last tick before 13:30; after
-// 13:30 the rest of the day session arms no signal and takes no
-// entry until the next session, pending signals keep across
-// sessions). stop_price is the current (open) / final (closed)
-// stop, updated when the +100 raise lifts it to the entry price.
-// max_profit （出場前最高獲利/浮盈， migration 0026) is the maximum
-// tick profit while holding (highest holding tick price - entry
-// price, entry tick included so >= 0; the same maxProfit the
-// ladder giveback take-profit tracks, so takeProfitGiveback
-// rows are always >= 200), current while open / final once
-// closed. Rows
-// written before 0026 have max_profit null until the background
-// backfill recomputes them from the tick cache (per exit day:
-// resume the B simulator from the previous day's b_trade_coverage
-// checkpoint, replay that day's cached ticks, verify the simulated
-// trade matches the stored row, update max_profit only — the trade
-// itself is never rewritten).
-// Migration 0025 purged the previous-definition cache
-// (initial stop entry - 300) so rows never mix; migration 0027
-// purged the +300-raise-to-entry+100 cache for the +100
-// breakeven raise; migration 0028 purged the single-tier
-// giveback cache for the ladder giveback; migration 0029
-// purged the previous-5m-bar-low initial-stop cache for the
-// bottom-fractal-low initial stop; migration 0030 purged that
-// cache for the key-bar-low initial stop when the fractal low
-// is above the entry price.
+// B組交易點 (entry redefined 2026-12-19, 只用 tick 上穿日K
+// MAXMA 進場）: while flat, a tick crossing up through the
+// daily MAXMA buys at that tick — previous tick <= daily
+// MAXMA and this tick > daily MAXMA, both against the MAXMA
+// in effect for this tick's trading day. Daily MAXMA =
+// max(MA5, MA10, MA20) over the closes of the last 5/10/20
+// completed trading days before the tick's trading day (a
+// trading day's close is its last near-month tick price,
+// previous trading day included), fixed within the trading
+// day, known before it starts; warm-up < 20 completed trading
+// days blocks. That is the only entry condition: the former
+// key bar （關鍵K), entry filter （前60K收 < 前前60K低且距離 >
+// 前60K下影線）, average-price entry, pending signal and
+// pending replacement were all removed 2026-12-19; merely
+// being above MAXMA never enters, re-entry after an exit
+// needs a fresh cross. level stores that day's daily MAXMA
+// value crossed at entry (may be fractional); key_close_price
+// is legacy (key-bar entry removed) and stored as 0. Stop:
+// initially the low of the most recent confirmed bottom
+// fractal （底分型， chart fractal definition incl. overlap
+// merge, on the continuous completed 5m sequence) confirmed
+// strictly before the entry tick's 5m bar, when that low is
+// at/below the entry price (equality keeps the fractal low);
+// a fractal low strictly above the entry price, or no
+// confirmed bottom fractal yet, falls back to the entry 5m
+// bar's own low formed up to and including the entry tick
+// (changed 2026-12-19, replacing the removed key bar's low;
+// never above the entry price), raised to the entry price
+// itself (breakeven) once a holding tick's profit reaches
+// +100 (tick >= entry price + 100, when higher; never
+// lowered), take-profit = ladder giveback: once the maximum
+// tick profit since entry (highest tick - entry price)
+// reaches +200, a tick whose profit shrinks to <= the
+// retained percentage for the maximum's tier exits (maximum
+// >= 200 keeps 25%, every further +100 adds 5 points —
+// >= 300 keeps 30%, >= 400 keeps 35%, >= 500 keeps 40%,
+// >= 600 keeps 45%, ... — capped at 95% from maximum
+// >= 1600) — dashedcross.ts), simulated tick by tick in
+// original file row order with the same download/parse
+// pipeline as the strategy precompute, for drawing entry/exit
+// markers on the 5m chart. Because an unknown pre-segment
+// position can stay open through any bounded warm-up under
+// the giveback rule, trades are computed by the full-history
+// stream from the first trading day forward
+// (runDashedCrossBacktest writes coverage + trades per day,
+// chunked and resumable) and cached here; the chart only ever
+// queries the visible bucket range, and a range the stream
+// has not reached yet advances the stream instead of
+// approximating from a warm-up. A trade is identified by
+// (entry_day, entry_tick_idx) — the entry tick's index in its
+// day's tick stream. Exit fields are null while open and fill
+// in when a later segment extends past the exit. exit_reason:
+// "stop" | "takeProfitGiveback" (the legacy "daySessionEnd" |
+// "nightSessionEnd" session-end forced close was removed
+// 2026-12-19 — 關掉換盤強制平倉： positions carry across
+// sessions/days until stop/giveback exits; the enum values
+// stay for shape compatibility but are never written).
+// stop_price is the current (open) / final (closed) stop,
+// updated when the +100 raise lifts it to the entry price.
+// max_profit （出場前最高獲利/浮盈） is the maximum tick profit
+// while holding (highest holding tick price - entry price,
+// entry tick included so >= 0; the same maxProfit the ladder
+// giveback take-profit tracks, so takeProfitGiveback rows are
+// always >= 200), current while open / final once closed.
+// Migrations 0025-0038 each purged the previous-definition
+// cache so rows never mix definitions; migration 0039 purged
+// the key-bar/filter/average/pending cache for the
+// daily-MAXMA-cross-only entry.
 export const bTradePoints = sqliteTable(
   "b_trade_points",
   {

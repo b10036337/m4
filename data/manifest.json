@@ -1,32 +1,32 @@
 {
- "generated_at": "2026-12-18T23:23:00.266061+00:00",
+ "generated_at": "2026-12-19T05:54:55.858802+00:00",
  "source_slug": "tai-zhi-qi-tradovate-kan-pan-jie-mian-m3",
  "app_name": "台指期 Tradovate 看盤介面 m3",
- "db_snapshot_bytes": 499511296,
+ "db_snapshot_bytes": 508682240,
  "tables": {
   "__drizzle_migrations": {
-   "rows": 30
+   "rows": 39
   },
   "b_trade_coverage": {
-   "rows": 3911
+   "rows": 3912
   },
   "b_trade_points": {
-   "rows": 6017
+   "rows": 2523
   },
   "bars_1d": {
-   "rows": 3911
+   "rows": 3912
   },
   "bars_1m": {
-   "rows": 3086896
+   "rows": 3088033
   },
   "bars_5m": {
-   "rows": 626899
+   "rows": 627127
   },
   "bars_60m": {
-   "rows": 52312
+   "rows": 52331
   },
   "catalog": {
-   "rows": 4798
+   "rows": 4799
   },
   "dashed_cross_checkpoint": {
    "rows": 1
@@ -35,10 +35,10 @@
    "rows": 1
   },
   "strategy_tick_trades": {
-   "rows": 1472
+   "rows": 1473
   },
   "tick_cache": {
-   "rows": 3911
+   "rows": 3912
   },
   "turtle_checkpoint": {
    "rows": 0
@@ -49,29 +49,29 @@
    "files": [
     "data/__drizzle_migrations.sql.gz.b64"
    ],
-   "sql_bytes": 3840,
-   "gz_bytes": 846
+   "sql_bytes": 4992,
+   "gz_bytes": 908
   },
   "b_trade_coverage": {
    "files": [
     "data/b_trade_coverage.sql.gz.b64"
    ],
-   "sql_bytes": 19125911,
-   "gz_bytes": 1844033
+   "sql_bytes": 24896625,
+   "gz_bytes": 2129520
   },
   "b_trade_points": {
    "files": [
     "data/b_trade_points.sql.gz.b64"
    ],
-   "sql_bytes": 999981,
-   "gz_bytes": 246351
+   "sql_bytes": 436328,
+   "gz_bytes": 73561
   },
   "bars_1d": {
    "files": [
     "data/bars_1d.sql.gz.b64"
    ],
-   "sql_bytes": 402899,
-   "gz_bytes": 101401
+   "sql_bytes": 403004,
+   "gz_bytes": 101430
   },
   "bars_1m": {
    "files": [
@@ -81,50 +81,50 @@
     "data/bars_1m.sql.gz.b64.part04",
     "data/bars_1m.sql.gz.b64.part05"
    ],
-   "sql_bytes": 310369266,
-   "gz_bytes": 38736441
+   "sql_bytes": 310484298,
+   "gz_bytes": 38754262
   },
   "bars_5m": {
    "files": [
     "data/bars_5m.sql.gz.b64"
    ],
-   "sql_bytes": 63501745,
-   "gz_bytes": 9187772
+   "sql_bytes": 63524991,
+   "gz_bytes": 9191871
   },
   "bars_60m": {
    "files": [
     "data/bars_60m.sql.gz.b64"
    ],
-   "sql_bytes": 5412741,
-   "gz_bytes": 993554
+   "sql_bytes": 5414718,
+   "gz_bytes": 993962
   },
   "catalog": {
    "files": [
     "data/catalog.sql.gz.b64"
    ],
-   "sql_bytes": 627946,
-   "gz_bytes": 209569
+   "sql_bytes": 628081,
+   "gz_bytes": 209617
   },
   "dashed_cross_checkpoint": {
    "files": [
     "data/dashed_cross_checkpoint.sql.gz.b64"
    ],
-   "sql_bytes": 11138,
-   "gz_bytes": 2395
+   "sql_bytes": 13604,
+   "gz_bytes": 2646
   },
   "strategy_tick_checkpoint": {
    "files": [
     "data/strategy_tick_checkpoint.sql.gz.b64"
    ],
-   "sql_bytes": 11349,
-   "gz_bytes": 1489
+   "sql_bytes": 10719,
+   "gz_bytes": 1422
   },
   "strategy_tick_trades": {
    "files": [
     "data/strategy_tick_trades.sql.gz.b64"
    ],
-   "sql_bytes": 301533,
-   "gz_bytes": 45642
+   "sql_bytes": 301779,
+   "gz_bytes": 45679
   },
   "turtle_checkpoint": {
    "files": [
@@ -137,18 +137,18 @@
    "files": [
     "data/tick_cache_meta.sql.gz.b64"
    ],
-   "sql_bytes": 619474,
-   "gz_bytes": 163611,
+   "sql_bytes": 619636,
+   "gz_bytes": 163683,
    "note": "INSERT INTO tick_cache without payload column; payload in data/tick/YYYY-MM-DD.bin.b64"
   }
  },
- "db_snapshot_sha256": "f6a4673536cb6633ddb8b2766abf2870528f024d02c70e159624928220c0b4ad",
+ "db_snapshot_sha256": "32b317eabb4b1f88507b1522ac81c8c0673028020ce846a056a384729b92fe57",
  "tick_cache": {
-  "days": 3911,
+  "days": 3912,
   "first_day": "2011-01-03",
-  "last_day": "2026-12-17",
-  "total_ticks": 297408820,
-  "total_payload_bytes": 213403886,
+  "last_day": "2026-12-18",
+  "total_ticks": 297494883,
+  "total_payload_bytes": 213485946,
   "per_day_files": "data/tick/YYYY-MM-DD.bin.b64 (base64 of the raw tick_cache.payload blob, codec in tick_cache_meta)",
   "manifest_file": "data/tick-manifest.json"
  }
